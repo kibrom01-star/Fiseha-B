@@ -1,0 +1,749 @@
+import React, { useState, useMemo } from "react";
+import { useData } from "../../context/DataContext";
+import type { ProductionRecord } from "../../types";
+import { PageHeader } from "../common/PageHeader";
+import { Button } from "../common/Button";
+import { ConfirmDialog } from "../common/ConfirmDialog";
+import { EmptyState } from "../common/EmptyState";
+import { Pagination } from "../common/Pagination";
+import { EthiopianDateInput } from "../common/EthiopianDateInput";
+import { formatNumber, formatDateWithDay, getSundayToSaturdayWeek, todayISO } from "../../lib/format";
+import { useShortcutNew } from "../../lib/shortcuts";
+import {
+  clearDraft,
+  FISEHA_DRAFTS_HYDRATED_EVENT,
+  loadDraft,
+  saveDraft,
+} from "../../lib/draftStorage";
+
+export function ProductionView() {
+  const {
+    productions,
+    createProduction,
+    updateProduction,
+    deleteProduction,
+    machines,
+    hcbTypes,
+    cementStockBags,
+  } = useData();
+
+  const initialDraft = useMemo(() => loadDraft<any>("production_form"), []);
+  const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
+  const [editingRecord, setEditingRecord] = useState<ProductionRecord | null>(
+    () => initialDraft?.data?.editingRecord ?? null
+  );
+  const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [filterMachine, setFilterMachine] = useState<string>("all");
+  const [filterHcb, setFilterHcb] = useState<string>("all");
+
+  // Form state (No prefilled values)
+  const [formData, setFormData] = useState<{
+    date: string;
+    machine_id: string;
+    hcb_type_id: string;
+    cement_bags_used: number;
+    panels_per_cement_bag: number;
+    blocks_per_panel: number;
+    broken_blocks: number;
+    notes: string;
+  }>(
+    () =>
+      initialDraft?.data?.formData || {
+        date: todayISO(),
+        machine_id: machines[0]?.id || "",
+        hcb_type_id: hcbTypes[0]?.id || "",
+        cement_bags_used: "" as unknown as number,
+        panels_per_cement_bag: "" as unknown as number,
+        blocks_per_panel: "" as unknown as number,
+        broken_blocks: "" as unknown as number,
+        notes: "",
+      }
+  );
+
+  const [formError, setFormError] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    const handleHydrated = () => {
+      if (!modalOpen) {
+        const d = loadDraft<any>("production_form");
+        if (d?.isOpen && d.data?.formData) {
+          setEditingRecord(d.data.editingRecord ?? null);
+          setFormData(d.data.formData);
+          setDraftRecovered(true);
+          setModalOpen(true);
+        }
+      }
+    };
+    window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+    return () => window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+  }, [modalOpen]);
+
+  React.useEffect(() => {
+    if (!modalOpen) return;
+    saveDraft(
+      "production_form",
+      { editingRecord, formData },
+      {
+        isOpen: true,
+        summary: formData.cement_bags_used ? `${formData.cement_bags_used} bags` : "Draft",
+      }
+    );
+  }, [modalOpen, editingRecord, formData]);
+
+  const closeProductionModal = () => {
+    setModalOpen(false);
+    setEditingRecord(null);
+    setDraftRecovered(false);
+    clearDraft("production_form");
+  };
+
+  // Live calculations for the form
+  const livePanels = useMemo(() => {
+    return Math.round((Number(formData.cement_bags_used) || 0) * (Number(formData.panels_per_cement_bag) || 0));
+  }, [formData.cement_bags_used, formData.panels_per_cement_bag]);
+
+  const liveTotalBlocks = useMemo(() => {
+    return livePanels * (Number(formData.blocks_per_panel) || 0);
+  }, [livePanels, formData.blocks_per_panel]);
+
+  const liveGoodBlocks = useMemo(() => {
+    return Math.max(0, liveTotalBlocks - (Number(formData.broken_blocks) || 0));
+  }, [liveTotalBlocks, formData.broken_blocks]);
+
+  // When HCB type changes in form
+  const handleHcbTypeChange = (typeId: string) => {
+    const selectedType = hcbTypes.find((t) => t.id === typeId);
+    setFormData((prev) => ({
+      ...prev,
+      hcb_type_id: typeId,
+      blocks_per_panel: selectedType ? selectedType.blocks_per_panel : prev.blocks_per_panel,
+    }));
+  };
+
+  const handleOpenAdd = () => {
+    setEditingRecord(null);
+    const defaultHcb = hcbTypes[0];
+    setFormData({
+      date: todayISO(),
+      machine_id: machines[0]?.id || "",
+      hcb_type_id: defaultHcb?.id || "",
+      cement_bags_used: "" as unknown as number,
+      panels_per_cement_bag: 15,
+      blocks_per_panel: defaultHcb ? defaultHcb.blocks_per_panel : 4,
+      broken_blocks: "" as unknown as number,
+      notes: "",
+    });
+    setFormError(null);
+    setDraftRecovered(false);
+    setModalOpen(true);
+  };
+
+  useShortcutNew(handleOpenAdd);
+
+  const handleOpenEdit = (rec: ProductionRecord) => {
+    setEditingRecord(rec);
+    setFormData({
+      date: rec.date,
+      machine_id: rec.machine_id,
+      hcb_type_id: rec.hcb_type_id,
+      cement_bags_used: rec.cement_bags_used,
+      panels_per_cement_bag: rec.panels_per_cement_bag,
+      blocks_per_panel: rec.blocks_per_panel,
+      broken_blocks: rec.broken_blocks,
+      notes: rec.notes || "",
+    });
+    setFormError(null);
+    setDraftRecovered(false);
+    setModalOpen(true);
+  };
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    const cementUsed = Number(formData.cement_bags_used);
+    if (!cementUsed || cementUsed <= 0) {
+      setFormError("Please enter valid cement bags used.");
+      return;
+    }
+
+    if (!editingRecord && cementUsed > cementStockBags) {
+      setFormError(`Insufficient cement stock! Yard has ${cementStockBags} bags available.`);
+      return;
+    }
+
+    const broken = Number(formData.broken_blocks) || 0;
+    if (broken > liveTotalBlocks) {
+      setFormError(`Broken blocks cannot exceed total produced blocks (${liveTotalBlocks}).`);
+      return;
+    }
+
+    if (editingRecord) {
+      const ok = updateProduction(editingRecord.id, {
+        date: formData.date,
+        machine_id: formData.machine_id,
+        hcb_type_id: formData.hcb_type_id,
+        cement_bags_used: cementUsed,
+        panels_per_cement_bag: Number(formData.panels_per_cement_bag) || 15,
+        blocks_per_panel: Number(formData.blocks_per_panel) || 4,
+        broken_blocks: broken,
+        notes: formData.notes,
+      });
+      if (ok) closeProductionModal();
+    } else {
+      const ok = createProduction({
+        date: formData.date,
+        machine_id: formData.machine_id,
+        hcb_type_id: formData.hcb_type_id,
+        cement_bags_used: cementUsed,
+        panels_per_cement_bag: Number(formData.panels_per_cement_bag) || 15,
+        blocks_per_panel: Number(formData.blocks_per_panel) || 4,
+        broken_blocks: broken,
+        notes: formData.notes,
+      });
+      if (ok) closeProductionModal();
+    }
+  };
+
+  // Filter, search & sort newest first so weeks stay grouped cleanly
+  const filtered = useMemo(() => {
+    return productions
+      .filter((p) => {
+        const m = machines.find((mac) => mac.id === p.machine_id);
+        const t = hcbTypes.find((typ) => typ.id === p.hcb_type_id);
+
+        if (filterMachine !== "all" && p.machine_id !== filterMachine) return false;
+        if (filterHcb !== "all" && p.hcb_type_id !== filterHcb) return false;
+
+        if (search.trim()) {
+          const query = search.toLowerCase();
+          const matchesDate = p.date.includes(query);
+          const matchesCode = (t?.code || "").toLowerCase().includes(query);
+          const matchesMachine = (m?.name || "").toLowerCase().includes(query);
+          if (!matchesDate && !matchesCode && !matchesMachine) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const dDiff = (b.date || "").localeCompare(a.date || "");
+        if (dDiff !== 0) return dDiff;
+        return (b.created_at || "").localeCompare(a.created_at || "");
+      });
+  }, [productions, filterMachine, filterHcb, search, machines, hcbTypes]);
+
+  // Weekly totals map keyed by Sunday ISO date
+  const weeklyStatsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { weekLabel: string; runs: number; cement: number; broken: number; goodBlocks: number }
+    >();
+    filtered.forEach((p) => {
+      const week = getSundayToSaturdayWeek(p.date);
+      const existing = map.get(week.sundayISO);
+      if (existing) {
+        existing.runs += 1;
+        existing.cement += Number(p.cement_bags_used) || 0;
+        existing.broken += Number(p.broken_blocks) || 0;
+        existing.goodBlocks += Number(p.good_blocks) || 0;
+      } else {
+        map.set(week.sundayISO, {
+          weekLabel: week.weekLabel,
+          runs: 1,
+          cement: Number(p.cement_bags_used) || 0,
+          broken: Number(p.broken_blocks) || 0,
+          goodBlocks: Number(p.good_blocks) || 0,
+        });
+      }
+    });
+    return map;
+  }, [filtered]);
+
+  // Totals
+  const totalCement = filtered.reduce((acc, p) => acc + p.cement_bags_used, 0);
+  const totalGoodBlocks = filtered.reduce((acc, p) => acc + p.good_blocks, 0);
+  const totalBroken = filtered.reduce((acc, p) => acc + p.broken_blocks, 0);
+
+  // Pagination for high-performance rendering on lower-spec PCs
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 25;
+
+  React.useEffect(() => {
+    setCurrentPage(1);
+  }, [search, filterMachine, filterHcb]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const paginatedProductions = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, currentPage, pageSize]);
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="Production Records"
+        subtitle="Manage daily casting shifts, panel yields, and finished good block additions"
+        actions={
+          <Button onClick={handleOpenAdd}>
+            + New Production
+          </Button>
+        }
+      />
+
+      {/* Filter Bar */}
+      <div className="fiseha-card p-3.5 flex flex-col sm:flex-row gap-3 items-center justify-between">
+        <div className="w-full sm:w-72">
+          <input
+            type="text"
+            placeholder="Search date, operator, machine..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="fiseha-input h-9 text-xs"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          <select
+            value={filterMachine}
+            onChange={(e) => setFilterMachine(e.target.value)}
+            className="fiseha-input h-9 text-xs w-full sm:w-40"
+          >
+            <option value="all">All Machines</option>
+            {machines.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.code} - {m.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={filterHcb}
+            onChange={(e) => setFilterHcb(e.target.value)}
+            className="fiseha-input h-9 text-xs w-full sm:w-40"
+          >
+            <option value="all">All HCB Types</option>
+            {hcbTypes.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.code}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Production Content */}
+      {filtered.length === 0 ? (
+        <EmptyState
+          title="No Production Records Found"
+          description="Record daily block pressing runs to deduct cement and add finished HCB to yard inventory."
+          action={
+            <Button onClick={handleOpenAdd}>
+              + Record Production
+            </Button>
+          }
+        />
+      ) : (
+        <>
+          {/* Desktop Table */}
+          <div className="fiseha-card hidden overflow-hidden lg:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-xs uppercase text-muted-foreground font-semibold">
+                    <th className="px-3 py-2.5 text-left">Date</th>
+                    <th className="px-3 py-2.5 text-left">Machine</th>
+                    <th className="px-3 py-2.5 text-left">HCB Type</th>
+                    <th className="px-3 py-2.5 text-right">Blk/Pnl</th>
+                    <th className="px-3 py-2.5 text-right">Cement (Bags)</th>
+                    <th className="px-3 py-2.5 text-right">Panels</th>
+                    <th className="px-3 py-2.5 text-right">Total Blocks</th>
+                    <th className="px-3 py-2.5 text-right text-red-500">Broken</th>
+                    <th className="px-3 py-2.5 text-right font-bold text-primary dark:text-blue-400">Good Blocks</th>
+                    <th className="px-3 py-2.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {paginatedProductions.map((r, idx) => {
+                    const machine = machines.find((m) => m.id === r.machine_id);
+                    const hcb = hcbTypes.find((t) => t.id === r.hcb_type_id);
+                    const week = getSundayToSaturdayWeek(r.date);
+                    const prevWeek =
+                      idx > 0 ? getSundayToSaturdayWeek(paginatedProductions[idx - 1].date) : null;
+                    const isNewWeek = idx === 0 || prevWeek?.sundayISO !== week.sundayISO;
+                    const weekStats = weeklyStatsMap.get(week.sundayISO);
+
+                    return (
+                      <React.Fragment key={r.id}>
+                        {isNewWeek && (
+                          <tr
+                            className={`bg-slate-100 dark:bg-slate-800/80 ${
+                              idx > 0 ? "border-t-2 border-slate-900 dark:border-slate-300" : ""
+                            }`}
+                          >
+                            <td colSpan={10} className="px-3 py-1.5 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-wide">
+                                  Week: {week.weekLabel}
+                                </span>
+                                {weekStats && (
+                                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                                    {weekStats.runs} {weekStats.runs === 1 ? "run" : "runs"} ·{" "}
+                                    {formatNumber(weekStats.cement)} bags ·{" "}
+                                    {formatNumber(weekStats.goodBlocks)} good blocks
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                        <tr className="hover:bg-white/40 dark:hover:bg-white/5 transition">
+                          <td className="px-3 py-3 whitespace-nowrap font-medium">
+                            {formatDateWithDay(r.date)}
+                          </td>
+                          <td className="px-3 py-3 whitespace-nowrap font-bold text-foreground">
+                            {machine?.code || r.machine_id}
+                          </td>
+                          <td className="px-3 py-3 whitespace-nowrap font-bold text-primary dark:text-blue-400">
+                            {hcb?.code || r.hcb_type_id}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums font-semibold text-muted-foreground">
+                            {r.blocks_per_panel}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums">{r.cement_bags_used}</td>
+                          <td className="px-3 py-3 text-right tabular-nums text-muted-foreground">
+                            {formatNumber(r.total_panels)}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums text-muted-foreground">
+                            {formatNumber(r.total_blocks)}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums text-red-600 font-semibold">
+                            {r.broken_blocks}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums font-black text-emerald-600 dark:text-emerald-400 text-base">
+                            {formatNumber(r.good_blocks)}
+                          </td>
+                          <td className="px-3 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                onClick={() => handleOpenEdit(r)}
+                                title="Edit"
+                                className="px-2 py-0.5 rounded border border-slate-300 text-foreground hover:bg-slate-100 text-xs font-bold cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                onClick={() => setDeleteId(r.id)}
+                                title="Delete"
+                                className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-primary/20 bg-primary/5 font-bold">
+                    <td className="px-3 py-2.5" colSpan={4}>
+                      Totals ({filtered.length} production runs)
+                    </td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{formatNumber(totalCement)}</td>
+                    <td className="px-3 py-2.5" colSpan={2}></td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-red-600">{formatNumber(totalBroken)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-primary dark:text-blue-400 text-base">
+                      {formatNumber(totalGoodBlocks)}
+                    </td>
+                    <td className="px-3 py-2.5"></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            <Pagination
+              currentPage={currentPage}
+              totalPages={totalPages}
+              totalItems={filtered.length}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+            />
+          </div>
+
+          {/* Mobile Cards */}
+          <div className="space-y-2.5 lg:hidden">
+            {paginatedProductions.map((r, idx) => {
+              const machine = machines.find((m) => m.id === r.machine_id);
+              const hcb = hcbTypes.find((t) => t.id === r.hcb_type_id);
+              const week = getSundayToSaturdayWeek(r.date);
+              const prevWeek =
+                idx > 0 ? getSundayToSaturdayWeek(paginatedProductions[idx - 1].date) : null;
+              const isNewWeek = idx === 0 || prevWeek?.sundayISO !== week.sundayISO;
+              const weekStats = weeklyStatsMap.get(week.sundayISO);
+
+              return (
+                <React.Fragment key={r.id}>
+                  {isNewWeek && (
+                    <div
+                      className={`px-3 py-2 rounded border border-slate-300 bg-slate-100 flex flex-wrap items-center justify-between gap-1.5 text-xs ${
+                        idx > 0 ? "mt-3 border-t-2 border-t-slate-900" : ""
+                      }`}
+                    >
+                      <span className="font-black text-slate-900 uppercase tracking-wide">
+                        Week: {week.weekLabel}
+                      </span>
+                      {weekStats && (
+                        <span className="text-[11px] font-bold text-slate-700 tabular-nums">
+                          {formatNumber(weekStats.goodBlocks)} blocks · {formatNumber(weekStats.cement)} bags
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className="fiseha-card p-4 space-y-3">
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-black text-foreground">{hcb?.code || "HCB"}</span>
+                          <span className="rounded-full bg-blue-100 dark:bg-blue-950 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300">
+                            {machine?.code || r.machine_id}
+                          </span>
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-0.5">{formatDateWithDay(r.date)}</p>
+                      </div>
+                      <div className="flex gap-1">
+                        <button
+                          onClick={() => handleOpenEdit(r)}
+                          className="px-2 py-0.5 rounded border border-slate-300 text-foreground text-xs font-bold cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => setDeleteId(r.id)}
+                          className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 text-xs font-bold cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-center pt-2 border-t border-white/20 dark:border-white/10">
+                      <div className="fiseha-card p-2">
+                        <p className="text-[10px] uppercase font-bold text-muted-foreground">Cement</p>
+                        <p className="text-sm font-bold text-foreground tabular-nums">{r.cement_bags_used} bags</p>
+                      </div>
+                      <div className="fiseha-card p-2">
+                        <p className="text-[10px] uppercase font-bold text-muted-foreground">Broken</p>
+                        <p className="text-sm font-bold text-red-600 tabular-nums">{r.broken_blocks}</p>
+                      </div>
+                      <div className="fiseha-card p-2 bg-emerald-500/10 border-emerald-400/30">
+                        <p className="text-[10px] uppercase font-bold text-emerald-700 dark:text-emerald-300">Good</p>
+                        <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                          {formatNumber(r.good_blocks)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </React.Fragment>
+              );
+            })}
+            <Pagination
+              currentPage={currentPage}
+              totalPages={totalPages}
+              totalItems={filtered.length}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+            />
+          </div>
+        </>
+      )}
+
+      {/* Add / Edit Production Modal */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-[60] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-4 bg-black/50">
+          <div className="glass-popup w-full max-w-lg my-auto max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded p-5 sm:p-6 pb-8 sm:pb-6 border border-slate-400">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-300">
+              <div className="flex items-center gap-2">
+                <h3 className="text-lg font-black text-foreground">
+                  {editingRecord ? "Edit Production Record" : "Record Production"}
+                </h3>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-800 text-[10px] font-bold">
+                  {draftRecovered ? "Draft Restored" : "Auto-Saved"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={closeProductionModal}
+                className="px-2 py-1 rounded border border-slate-300 text-xs font-bold text-foreground hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            {/* Auto-inventory notice */}
+            <div className="mt-3 text-xs font-semibold text-emerald-700 bg-transparent border-0 px-0.5">
+              Auto-inventory: Recording production will deduct used cement from yard stock and credit good blocks to finished inventory.
+            </div>
+
+            <form onSubmit={handleSave} className="mt-3 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <EthiopianDateInput
+                  label="Production Date"
+                  required
+                  value={formData.date}
+                  onChange={(d) => setFormData({ ...formData, date: d })}
+                />
+
+                <div>
+                  <label className="fiseha-label">Machine</label>
+                  <select
+                    value={formData.machine_id}
+                    onChange={(e) => setFormData({ ...formData, machine_id: e.target.value })}
+                    className="fiseha-input"
+                  >
+                    {machines.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.code} - {m.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="fiseha-label">HCB Type</label>
+                  <select
+                    value={formData.hcb_type_id}
+                    onChange={(e) => handleHcbTypeChange(e.target.value)}
+                    className="fiseha-input"
+                  >
+                    {hcbTypes.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.code}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="fiseha-label">
+                    Cement Bags Used <span className="text-primary font-bold">(Avail: {cementStockBags})</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    required
+                    placeholder="Enter cement bags"
+                    value={formData.cement_bags_used ?? ""}
+                    onChange={(e) => setFormData({ ...formData, cement_bags_used: e.target.value as any })}
+                    className="fiseha-input"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="fiseha-label">Panels / Bag</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    required
+                    placeholder="Panels"
+                    value={formData.panels_per_cement_bag ?? ""}
+                    onChange={(e) => setFormData({ ...formData, panels_per_cement_bag: e.target.value as any })}
+                    className="fiseha-input"
+                  />
+                </div>
+
+                <div>
+                  <label className="fiseha-label">Blocks / Panel</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    required
+                    placeholder="Blocks"
+                    value={formData.blocks_per_panel ?? ""}
+                    onChange={(e) => setFormData({ ...formData, blocks_per_panel: e.target.value as any })}
+                    className="fiseha-input"
+                  />
+                </div>
+
+                <div>
+                  <label className="fiseha-label">Broken Blocks (Optional)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="0 (Optional)"
+                    value={formData.broken_blocks ?? ""}
+                    onChange={(e) => setFormData({ ...formData, broken_blocks: e.target.value as any })}
+                    className="fiseha-input"
+                  />
+                </div>
+              </div>
+
+              {/* Real-time Calculation Preview Card */}
+              <div className="fiseha-card p-3.5 bg-gradient-to-br from-primary/5 to-primary/10 border-primary/20 space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold text-muted-foreground uppercase">
+                  <span>Calculated Panels: {livePanels.toLocaleString()}</span>
+                  <span>Gross Blocks: {liveTotalBlocks.toLocaleString()}</span>
+                </div>
+                <div className="flex items-center justify-between pt-1 border-t border-primary/20">
+                  <span className="text-sm font-bold text-foreground">Good Blocks Output:</span>
+                  <span className="text-xl font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {liveGoodBlocks.toLocaleString()} Blocks
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="fiseha-label">Production Notes</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Good compaction, standard aggregate mix"
+                  value={formData.notes}
+                  onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                  className="fiseha-input"
+                />
+              </div>
+
+              {formError && (
+                <div className="rounded-xl bg-red-100 dark:bg-red-950/80 p-3 text-xs font-semibold text-red-700 dark:text-red-300 border border-red-300">
+                  {formError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-white/20 dark:border-white/10">
+                <Button type="button" variant="outline" onClick={closeProductionModal}>
+                  Cancel
+                </Button>
+                <Button type="submit">
+                  {editingRecord ? "Update Record" : "Confirm & Cast Blocks"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation */}
+      <ConfirmDialog
+        open={Boolean(deleteId)}
+        onOpenChange={(open) => !open && setDeleteId(null)}
+        title="Delete Production Record?"
+        description="Deleting this production run will restore the used cement back into your inventory ledger and deduct the produced good blocks from stock."
+        confirmLabel="Delete & Reverse Stock"
+        onConfirm={() => {
+          if (deleteId) {
+            deleteProduction(deleteId);
+            setDeleteId(null);
+          }
+        }}
+      />
+    </div>
+  );
+}
