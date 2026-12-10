@@ -15,8 +15,10 @@ import {
   formatDateWithDay,
   formatTime,
   todayISO,
-  getNextSequentialCode,
+  getNextCustomerInvoiceNumber,
+  getCustomerInvoicePrefix,
   normalizeEntityKey,
+  getSundayToSaturdayWeek,
 } from "../../lib/format";
 import { DeliveryInvoiceModal, type DeliveryInvoiceData } from "./DeliveryInvoiceModal";
 import { AutocompleteInput } from "../common/AutocompleteInput";
@@ -24,12 +26,14 @@ import { LoadedByField } from "../common/LoadedByField";
 import { buildSavedCustomerSuggestions, type SavedCustomerSuggestion } from "../../lib/entitySuggestions";
 import { useShortcutNew } from "../../lib/shortcuts";
 import { buildOrderProgressByType, normalizeDispatchLineItems, projectOrderAfterDispatch } from "../../lib/invoiceProgress";
+import { getNextReceiptCode } from "../../lib/receiptOrder";
 import {
   clearDraft,
   FISEHA_DRAFTS_HYDRATED_EVENT,
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export interface UnifiedSaleItem {
   id: string;
@@ -105,7 +109,8 @@ export function SalesView() {
   const [receiveCustId, setReceiveCustId] = useState<string>("");
   const [receiveAmount, setReceiveAmount] = useState<number | "">("");
   const [receiveDate, setReceiveDate] = useState<string>(todayISO());
-  const [receiveMethod, setReceiveMethod] = useState<"Cash" | "Transfer">("Cash");
+  const [receiveMethod, setReceiveMethod] = useState<"Cash" | "Transfer" | "">("");
+  const [receiveRecNo, setReceiveRecNo] = useState<string>("");
   const [receiveNote, setReceiveNote] = useState<string>("");
   const [deleteTarget, setDeleteTarget] = useState<{
     saleId?: string;
@@ -117,8 +122,10 @@ export function SalesView() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [machineFilter, setMachineFilter] = useState<string>("all");
+  const [hcbTypeFilter, setHcbTypeFilter] = useState<string>("all");
   const [typeFilter, setTypeFilter] = useState<"all" | "direct" | "order_dispatch">("all");
   const [vatFilter, setVatFilter] = useState<"all" | "with_vat" | "without_vat">("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
   const [activeInvoice, setActiveInvoice] = useState<DeliveryInvoiceData | null>(null);
   const [hoveredSaleKey, setHoveredSaleKey] = useState<string | null>(null);
 
@@ -129,7 +136,9 @@ export function SalesView() {
     unit_price: number | "";
   };
 
-  // New Sale Form (Sequential numbering starting from 001)
+  const [invoiceManuallyEdited, setInvoiceManuallyEdited] = useState(false);
+
+  // New Sale Form (Buyer 3-letter prefix sequential numbering starting from 001)
   const [formData, setFormData] = useState<{
     invoice_no: string;
     fs_no: string;
@@ -141,9 +150,9 @@ export function SalesView() {
     machine_id: string;
     items: SaleFormLineItem[];
     with_vat: boolean;
-    payment_status: "full" | "partial" | "unpaid";
+    payment_status: "full" | "partial" | "unpaid" | "";
     paid_amount: number | "";
-    payment_method: "Cash" | "Transfer";
+    payment_method: "Cash" | "Transfer" | "";
     loading_status: "Loaded by Labour" | "Not Loaded by Labour";
     loaded_by: string;
     driver_name: string;
@@ -153,27 +162,27 @@ export function SalesView() {
     notes: string;
   }>(() =>
     initialSaleDraft?.data?.formData || {
-      invoice_no: getNextSequentialCode(sales.map((s) => s.invoice_no), "INV", 3),
+      invoice_no: "",
       fs_no: "",
       date: todayISO(),
-      customer_id: "new",
+      customer_id: "",
       customer_name: "",
       customer_phone: "",
       customer_tin: "",
-      machine_id: machines[0]?.id || "",
+      machine_id: "",
       items: [
         {
-          hcb_type_id: hcbTypes[0]?.id || "",
-          machine_id: machines[0]?.id || "",
+          hcb_type_id: "",
+          machine_id: "",
           quantity: "",
-          unit_price: hcbTypes[0]?.default_price ?? "",
+          unit_price: "",
         },
       ],
       with_vat: false,
-      payment_status: "full",
+      payment_status: "",
       paid_amount: "",
-      payment_method: "Cash",
-      loading_status: "Loaded by Labour",
+      payment_method: "",
+      loading_status: "Not Loaded by Labour",
       loaded_by: "",
       driver_name: "",
       truck_plate: "",
@@ -232,6 +241,7 @@ export function SalesView() {
 
   // Available stock for a specific machine & HCB type (restoring previous qty when editing same machine+type)
   const getAvailableStockForType = (machineId: string, hcbTypeId: string) => {
+    if (!hcbTypeId) return 0;
     const base = getHcbStock(machineId, hcbTypeId);
     const restored = editingOldStockMap?.[`${machineId}|${hcbTypeId}`] || 0;
     return base + restored;
@@ -249,33 +259,32 @@ export function SalesView() {
   }, [formData.items]);
 
   const handleOpenAdd = () => {
-    const nextInv = getNextSequentialCode(sales.map((s) => s.invoice_no), "INV", 3);
-    const defaultHcb = hcbTypes[0];
     setEditingSaleId(null);
     setEditingOldStockMap(null);
     setEditingDispatchTarget(null);
+    setInvoiceManuallyEdited(false);
     setFormData({
-      invoice_no: nextInv,
+      invoice_no: "",
       fs_no: "",
       date: todayISO(),
-      customer_id: "new",
+      customer_id: "",
       customer_name: "",
       customer_phone: "",
       customer_tin: "",
-      machine_id: machines[0]?.id || "",
+      machine_id: "",
       items: [
         {
-          hcb_type_id: defaultHcb?.id || "",
-          machine_id: machines[0]?.id || "",
+          hcb_type_id: "",
+          machine_id: "",
           quantity: "",
-          unit_price: defaultHcb?.default_price ?? "",
+          unit_price: "",
         },
       ],
       with_vat: false,
-      payment_status: "full",
+      payment_status: "",
       paid_amount: "",
-      payment_method: "Cash",
-      loading_status: "Loaded by Labour",
+      payment_method: "",
+      loading_status: "Not Loaded by Labour",
       loaded_by: "",
       driver_name: "",
       truck_plate: "",
@@ -389,7 +398,7 @@ export function SalesView() {
         (existingPayment?.method as "Cash" | "Transfer") ||
         linkedDispatch?.payment_method ||
         "Cash",
-      loading_status: item.loadingStatus || "Loaded by Labour",
+      loading_status: item.loadingStatus || "Not Loaded by Labour",
       loaded_by: item.rawSale?.loaded_by || linkedDispatch?.loaded_by || "",
       driver_name: item.driverName || "",
       truck_plate: item.truckPlate || "",
@@ -397,6 +406,7 @@ export function SalesView() {
       delivery_location: item.deliveryLocation || "",
       notes: item.notes || "",
     });
+    setInvoiceManuallyEdited(true);
     setFormError(null);
     setDraftRecovered(false);
     setAddModalOpen(true);
@@ -410,6 +420,10 @@ export function SalesView() {
   const applyCustomerSuggestion = (suggestion: SavedCustomerSuggestion) => {
     setFormData((prev) => ({
       ...prev,
+      invoice_no:
+        !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
+          ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), suggestion.name, 3)
+          : prev.invoice_no,
       customer_id: suggestion.customerId || "new",
       customer_name: suggestion.name,
       customer_phone: suggestion.phone || prev.customer_phone,
@@ -421,10 +435,14 @@ export function SalesView() {
   };
 
   const handleCustomerChange = (custId: string) => {
-    if (custId === "new") {
+    if (!custId || custId === "new") {
       setFormData((prev) => ({
         ...prev,
-        customer_id: "new",
+        invoice_no:
+          !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
+            ? ""
+            : prev.invoice_no,
+        customer_id: custId,
         customer_name: "",
         customer_phone: "",
         customer_tin: "",
@@ -438,6 +456,10 @@ export function SalesView() {
       );
       setFormData((prev) => ({
         ...prev,
+        invoice_no:
+          !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
+            ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), found.name, 3)
+            : prev.invoice_no,
         customer_id: found.id,
         customer_name: found.name,
         customer_phone: enriched?.phone || found.phone || "",
@@ -452,24 +474,15 @@ export function SalesView() {
   const handleAddSaleItem = () => {
     setFormData((prev) => {
       if (prev.items.length >= 4) return prev;
-      const usedIds = new Set(prev.items.map((it) => it.hcb_type_id));
-      const nextHcb = hcbTypes.find((t) => !usedIds.has(t.id)) || hcbTypes[0];
-      const nextHcbId = nextHcb?.id || "";
-      const bestMachine =
-        machines.find((m) => getAvailableStockForType(m.id, nextHcbId) > 0)?.id ||
-        prev.items[prev.items.length - 1]?.machine_id ||
-        prev.machine_id ||
-        machines[0]?.id ||
-        "";
       return {
         ...prev,
         items: [
           ...prev.items,
           {
-            hcb_type_id: nextHcbId,
-            machine_id: bestMachine,
+            hcb_type_id: "",
+            machine_id: "",
             quantity: "",
-            unit_price: nextHcb?.default_price ?? "",
+            unit_price: "",
           },
         ],
       };
@@ -492,8 +505,12 @@ export function SalesView() {
         if (idx !== index) return it;
         const updated = { ...it, ...patch };
         if (patch.hcb_type_id !== undefined && patch.unit_price === undefined) {
-          const found = hcbTypes.find((t) => t.id === patch.hcb_type_id);
-          if (found) updated.unit_price = found.default_price;
+          if (patch.hcb_type_id === "") {
+            updated.unit_price = "";
+          } else {
+            const found = hcbTypes.find((t) => t.id === patch.hcb_type_id);
+            if (found) updated.unit_price = found.default_price;
+          }
         }
         return updated;
       });
@@ -521,7 +538,7 @@ export function SalesView() {
         setFormError(`Please select a block type for Item #${i + 1}.`);
         return;
       }
-      if (!(row.machine_id || formData.machine_id || machines[0]?.id)) {
+      if (!(row.machine_id || formData.machine_id)) {
         setFormError(`Please select a source machine line for Item #${i + 1}.`);
         return;
       }
@@ -532,7 +549,16 @@ export function SalesView() {
       }
     }
 
-    const fallbackMachineId = formData.machine_id || machines[0]?.id || "";
+    if (!formData.payment_status) {
+      setFormError("Please select Payment Terms.");
+      return;
+    }
+    if (formData.payment_status !== "unpaid" && !formData.payment_method) {
+      setFormError("Please select a Payment Method.");
+      return;
+    }
+
+    const fallbackMachineId = formData.machine_id || "";
     const resolvedItems: SaleItem[] = formData.items.map((it) => ({
       hcb_type_id: it.hcb_type_id,
       quantity: Number(it.quantity) || 0,
@@ -540,6 +566,8 @@ export function SalesView() {
       machine_id: it.machine_id || fallbackMachineId,
     }));
     const primaryMachineId = resolvedItems[0]?.machine_id || fallbackMachineId;
+    const resolvedPaymentStatus = formData.payment_status;
+    const resolvedPaymentMethod = (formData.payment_method || "Cash") as "Cash" | "Transfer";
 
     const qty = liveTotalQty;
     const totalAmount = liveTotalPrice;
@@ -551,9 +579,9 @@ export function SalesView() {
         : resolvedItems[0].unit_price;
 
     const actualPaid =
-      formData.payment_status === "full"
+      resolvedPaymentStatus === "full"
         ? totalAmount
-        : formData.payment_status === "partial"
+        : resolvedPaymentStatus === "partial"
         ? Math.min(totalAmount, Math.max(0, Number(formData.paid_amount) || 0))
         : 0;
 
@@ -580,8 +608,16 @@ export function SalesView() {
         ? Math.max(0, (Number(projectedOrder.quantity) || 0) - (Number(projectedOrder.dispatched_quantity) || 0))
         : undefined;
 
+      const resolvedInvoiceNo =
+        formData.invoice_no.trim() ||
+        getNextCustomerInvoiceNumber(
+          sales.map((s) => s.invoice_no),
+          formData.customer_name,
+          3
+        );
+
       return {
-        invoiceNo: formData.invoice_no.trim() || "INV",
+        invoiceNo: resolvedInvoiceNo || getCustomerInvoicePrefix(formData.customer_name),
         fsNo: formData.fs_no.trim() || undefined,
         orderNumber: orderMeta?.orderNumber,
         tripNumber: orderMeta?.tripNumber,
@@ -619,6 +655,14 @@ export function SalesView() {
       };
     };
 
+    const submitInvoiceNo =
+      formData.invoice_no.trim() ||
+      getNextCustomerInvoiceNumber(
+        sales.map((s) => s.invoice_no),
+        formData.customer_name,
+        3
+      );
+
     if (editingDispatchTarget) {
       const dispatchItem = resolvedItems[0];
       const linkedOrder = orders.find((o) => o.id === editingDispatchTarget.orderId);
@@ -635,7 +679,7 @@ export function SalesView() {
         })),
         unit_price: avgUnitPrice,
         with_vat: Boolean(formData.with_vat),
-        sale_invoice_no: formData.invoice_no.trim(),
+        sale_invoice_no: submitInvoiceNo,
         fs_no: formData.fs_no.trim(),
         loading_status: formData.loading_status,
         loaded_by: formData.loading_status === "Loaded by Labour" ? (formData.loaded_by.trim() || undefined) : undefined,
@@ -645,9 +689,9 @@ export function SalesView() {
         delivery_location: formData.delivery_location.trim(),
         notes: formData.notes,
         paymentConfig: {
-          payment_status: formData.payment_status,
+          payment_status: resolvedPaymentStatus,
           paid_amount: actualPaid,
-          payment_method: formData.payment_method,
+          payment_method: resolvedPaymentMethod,
         },
       });
       if (ok) {
@@ -670,10 +714,10 @@ export function SalesView() {
       const ok = updateSale(
         editingSaleId,
         {
-          invoice_no: formData.invoice_no,
+          invoice_no: submitInvoiceNo,
           fs_no: formData.fs_no.trim(),
           date: formData.date,
-          customer_id: formData.customer_id,
+          customer_id: formData.customer_id === "new" ? "" : formData.customer_id,
           customer_name: formData.customer_name,
           customer_phone: formData.customer_phone,
           customer_tin: formData.customer_tin.trim() || undefined,
@@ -693,9 +737,9 @@ export function SalesView() {
           notes: formData.notes,
         },
         {
-          payment_status: formData.payment_status,
+          payment_status: resolvedPaymentStatus,
           paid_amount: actualPaid,
-          payment_method: formData.payment_method,
+          payment_method: resolvedPaymentMethod,
         }
       );
       if (ok) {
@@ -709,10 +753,10 @@ export function SalesView() {
 
     const ok = createSale(
       {
-        invoice_no: formData.invoice_no,
+        invoice_no: submitInvoiceNo,
         fs_no: formData.fs_no.trim() || undefined,
         date: formData.date,
-        customer_id: formData.customer_id,
+        customer_id: formData.customer_id === "new" ? "" : formData.customer_id,
         customer_name: formData.customer_name,
         customer_phone: formData.customer_phone,
         customer_tin: formData.customer_tin.trim() || undefined,
@@ -732,7 +776,7 @@ export function SalesView() {
         notes: formData.notes,
       },
       actualPaid,
-      formData.payment_method
+      resolvedPaymentMethod
     );
 
     if (ok) {
@@ -757,12 +801,11 @@ export function SalesView() {
   }, [customersWithStats, receiveCustId]);
 
   const handleOpenReceiveMoney = () => {
-    const firstWithBal = customersWithStats.find((c) => c.stats.balance > 0) || customersWithStats[0];
-    const defaultId = firstWithBal?.id || "";
-    setReceiveCustId(defaultId);
+    setReceiveCustId("");
     setReceiveAmount("");
     setReceiveDate(todayISO());
-    setReceiveMethod("Cash");
+    setReceiveMethod("");
+    setReceiveRecNo(getNextReceiptCode(payments));
     setReceiveNote("");
     setPayError(null);
     setReceiveMoneyOpen(true);
@@ -775,12 +818,23 @@ export function SalesView() {
       setPayError("Please select a customer.");
       return;
     }
+    if (!receiveMethod) {
+      setPayError("Please select a payment method.");
+      return;
+    }
     const amt = Number(receiveAmount);
     if (!amt || amt <= 0) {
       setPayError("Please enter a valid payment amount greater than 0.");
       return;
     }
-    const ok = recordCustomerAccountPayment(receiveCustId, amt, receiveMethod, receiveDate, receiveNote.trim());
+    const ok = recordCustomerAccountPayment(
+      receiveCustId,
+      amt,
+      receiveMethod,
+      receiveDate,
+      receiveNote.trim(),
+      receiveRecNo.trim()
+    );
     if (ok) {
       setReceiveMoneyOpen(false);
     }
@@ -956,12 +1010,9 @@ export function SalesView() {
     });
 
     // NOTICE: We do NOT include raw orders (e.g. 10,000 blocks). Only the dispatched part is shown!
-    return [...directItems, ...standaloneDispatches].sort((a, b) => {
-      const da = a.date || "";
-      const db = b.date || "";
-      if (db !== da) return db.localeCompare(da);
-      return (b.createdAt || "").localeCompare(a.createdAt || "");
-    });
+    return [...directItems, ...standaloneDispatches].sort((a, b) =>
+      compareByDate(a.date, b.date, "desc", a.createdAt, b.createdAt)
+    );
   }, [sales, orders, customers, getSalePaymentSummary]);
 
   const itemMatchesMachine = (item: UnifiedSaleItem, mId: string) => {
@@ -970,43 +1021,52 @@ export function SalesView() {
     return rows.some((r) => (r.machine_id || item.machineId) === mId);
   };
 
+  const itemMatchesHcbType = (item: UnifiedSaleItem, hcbId: string) => {
+    const rows =
+      item.items && item.items.length > 0 ? item.items : [{ hcb_type_id: item.hcbTypeId }];
+    return rows.some((r) => (r.hcb_type_id || item.hcbTypeId) === hcbId);
+  };
+
   // Filtered List
   const filtered = useMemo(() => {
-    return unifiedSales.filter((item) => {
-      if (typeFilter !== "all" && item.sourceType !== typeFilter) return false;
-      if (machineFilter !== "all" && !itemMatchesMachine(item, machineFilter)) return false;
-      if (statusFilter !== "all" && item.paymentStatus !== statusFilter) return false;
-      if (vatFilter === "with_vat" && !item.withVat) return false;
-      if (vatFilter === "without_vat" && item.withVat) return false;
+    return unifiedSales
+      .filter((item) => {
+        if (typeFilter !== "all" && item.sourceType !== typeFilter) return false;
+        if (machineFilter !== "all" && !itemMatchesMachine(item, machineFilter)) return false;
+        if (hcbTypeFilter !== "all" && !itemMatchesHcbType(item, hcbTypeFilter)) return false;
+        if (statusFilter !== "all" && item.paymentStatus !== statusFilter) return false;
+        if (vatFilter === "with_vat" && !item.withVat) return false;
+        if (vatFilter === "without_vat" && item.withVat) return false;
 
-      if (search.trim()) {
-        const q = search.trim().toLowerCase();
-        const matchRef = String(item.referenceNo || "").toLowerCase().includes(q);
-        const matchFs = String(item.fsNo || "").toLowerCase().includes(q);
-        const matchOrder = String(item.orderNumber || "").toLowerCase().includes(q);
-        const matchCust = String(item.customerName || "").toLowerCase().includes(q);
-        const matchPhone = String(item.customerPhone || "").toLowerCase().includes(q);
-        const matchDate = String(item.date || "").toLowerCase().includes(q);
-        const matchDriver = String(item.driverName || "").toLowerCase().includes(q);
-        const matchPlate = String(item.truckPlate || "").toLowerCase().includes(q);
-        const matchBlockType =
-          (item.items && item.items.length > 0
-            ? item.items
-            : [{ hcb_type_id: item.hcbTypeId }]
-          ).some((it) => {
-            const t = hcbTypes.find((x) => x.id === it.hcb_type_id);
-            return (
-              String(t?.code || "").toLowerCase().includes(q) ||
-              String(t?.name || "").toLowerCase().includes(q)
-            );
-          });
-        if (!matchRef && !matchFs && !matchOrder && !matchCust && !matchPhone && !matchDate && !matchDriver && !matchPlate && !matchBlockType) {
-          return false;
+        if (search.trim()) {
+          const q = search.trim().toLowerCase();
+          const matchRef = String(item.referenceNo || "").toLowerCase().includes(q);
+          const matchFs = String(item.fsNo || "").toLowerCase().includes(q);
+          const matchOrder = String(item.orderNumber || "").toLowerCase().includes(q);
+          const matchCust = String(item.customerName || "").toLowerCase().includes(q);
+          const matchPhone = String(item.customerPhone || "").toLowerCase().includes(q);
+          const matchDate = String(item.date || "").toLowerCase().includes(q);
+          const matchDriver = String(item.driverName || "").toLowerCase().includes(q);
+          const matchPlate = String(item.truckPlate || "").toLowerCase().includes(q);
+          const matchBlockType =
+            (item.items && item.items.length > 0
+              ? item.items
+              : [{ hcb_type_id: item.hcbTypeId }]
+            ).some((it) => {
+              const t = hcbTypes.find((x) => x.id === it.hcb_type_id);
+              return (
+                String(t?.code || "").toLowerCase().includes(q) ||
+                String(t?.name || "").toLowerCase().includes(q)
+              );
+            });
+          if (!matchRef && !matchFs && !matchOrder && !matchCust && !matchPhone && !matchDate && !matchDriver && !matchPlate && !matchBlockType) {
+            return false;
+          }
         }
-      }
-      return true;
-    });
-  }, [unifiedSales, typeFilter, machineFilter, statusFilter, vatFilter, search, hcbTypes]);
+        return true;
+      })
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.createdAt, b.createdAt));
+  }, [unifiedSales, typeFilter, machineFilter, hcbTypeFilter, statusFilter, vatFilter, search, hcbTypes, dateSortOrder]);
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -1017,6 +1077,35 @@ export function SalesView() {
     const start = (safePage - 1) * pageSize;
     return filtered.slice(start, start + pageSize);
   }, [filtered, safePage]);
+
+  // Weekly totals map keyed by Sunday ISO date (Sunday – Saturday)
+  const weeklyStatsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { weekLabel: string; count: number; blocks: number; total: number; paid: number; balance: number }
+    >();
+    filtered.forEach((item) => {
+      const week = getSundayToSaturdayWeek(item.date);
+      const existing = map.get(week.sundayISO);
+      if (existing) {
+        existing.count += 1;
+        existing.blocks += Number(item.quantity) || 0;
+        existing.total += Number(item.totalPrice) || 0;
+        existing.paid += Number(item.paidAmount) || 0;
+        existing.balance += Number(item.balance) || 0;
+      } else {
+        map.set(week.sundayISO, {
+          weekLabel: week.weekLabel,
+          count: 1,
+          blocks: Number(item.quantity) || 0,
+          total: Number(item.totalPrice) || 0,
+          paid: Number(item.paidAmount) || 0,
+          balance: Number(item.balance) || 0,
+        });
+      }
+    });
+    return map;
+  }, [filtered]);
 
   // Per-Filter Sums (always show total sum of every filter category)
   const filterTotals = useMemo(() => {
@@ -1034,6 +1123,27 @@ export function SalesView() {
       byMachine[m.id] = sumItems(unifiedSales.filter((i) => itemMatchesMachine(i, m.id)));
     });
 
+    const byHcbType: Record<string, { count: number; blocks: number; total: number }> = {};
+    hcbTypes.forEach((t) => {
+      const matching = unifiedSales.filter((i) => itemMatchesHcbType(i, t.id));
+      const blocks = matching.reduce((sum, item) => {
+        const rows =
+          item.items && item.items.length > 0
+            ? item.items
+            : [{ hcb_type_id: item.hcbTypeId, quantity: item.quantity }];
+        return (
+          sum +
+          rows
+            .filter((r) => (r.hcb_type_id || item.hcbTypeId) === t.id)
+            .reduce((s, r) => s + (Number(r.quantity) || 0), 0)
+        );
+      }, 0);
+      byHcbType[t.id] = {
+        ...sumItems(matching),
+        blocks,
+      };
+    });
+
     return {
       all: sumItems(unifiedSales),
       direct: sumItems(unifiedSales.filter((i) => i.sourceType === "direct")),
@@ -1044,12 +1154,14 @@ export function SalesView() {
       partial: sumItems(unifiedSales.filter((i) => i.paymentStatus === "partial")),
       unpaid: sumItems(unifiedSales.filter((i) => i.paymentStatus === "unpaid")),
       byMachine,
+      byHcbType,
     };
-  }, [unifiedSales, machines]);
+  }, [unifiedSales, machines, hcbTypes]);
 
   const isFiltered =
     typeFilter !== "all" ||
     machineFilter !== "all" ||
+    hcbTypeFilter !== "all" ||
     statusFilter !== "all" ||
     vatFilter !== "all" ||
     Boolean(search.trim());
@@ -1059,7 +1171,6 @@ export function SalesView() {
     const totalRev = filtered.reduce((acc, i) => acc + i.totalPrice, 0);
     const totalCollected = filtered.reduce((acc, i) => acc + i.paidAmount, 0);
     const totalOutstanding = filtered.reduce((acc, i) => acc + i.balance, 0);
-    const totalBlocksSold = filtered.reduce((acc, i) => acc + i.quantity, 0);
     const withVatTotal = filtered.reduce((acc, i) => acc + (i.withVat ? i.totalPrice : 0), 0);
     const vatAmount = filtered.reduce((acc, i) => acc + (i.withVat ? (i.totalPrice * 15) / 115 : 0), 0);
 
@@ -1069,7 +1180,11 @@ export function SalesView() {
         item.items && item.items.length > 0
           ? item.items
           : [{ hcb_type_id: item.hcbTypeId, quantity: item.quantity, unit_price: item.unitPrice }];
-      rows.forEach((r) => {
+      const matchingRows =
+        hcbTypeFilter !== "all"
+          ? rows.filter((r) => (r.hcb_type_id || item.hcbTypeId) === hcbTypeFilter)
+          : rows;
+      matchingRows.forEach((r) => {
         const id = r.hcb_type_id || "unknown";
         const t = hcbTypes.find((x) => x.id === id);
         const code = t?.code || id || "HCB";
@@ -1084,6 +1199,10 @@ export function SalesView() {
       });
     });
     const blocksByType = Object.values(typeMap).sort((a, b) => b.quantity - a.quantity);
+    const totalBlocksSold =
+      hcbTypeFilter !== "all"
+        ? blocksByType.reduce((acc, bt) => acc + bt.quantity, 0)
+        : filtered.reduce((acc, i) => acc + i.quantity, 0);
 
     return {
       totalRev,
@@ -1094,7 +1213,7 @@ export function SalesView() {
       vatAmount,
       blocksByType,
     };
-  }, [filtered, hcbTypes]);
+  }, [filtered, hcbTypes, hcbTypeFilter]);
 
   return (
     <div className="space-y-5">
@@ -1261,7 +1380,7 @@ export function SalesView() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">VAT:</span>
               <select
                 value={vatFilter}
@@ -1269,7 +1388,7 @@ export function SalesView() {
                   setVatFilter(e.target.value as "all" | "with_vat" | "without_vat");
                   setCurrentPage(1);
                 }}
-                className="fiseha-input h-9 text-xs w-52"
+                className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-52"
               >
                 <option value="all">
                   All VAT ({filterTotals.all.count} · {formatCurrency(filterTotals.all.total)})
@@ -1283,7 +1402,7 @@ export function SalesView() {
               </select>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Machine:</span>
               <select
                 value={machineFilter}
@@ -1291,7 +1410,7 @@ export function SalesView() {
                   setMachineFilter(e.target.value);
                   setCurrentPage(1);
                 }}
-                className="fiseha-input h-9 text-xs w-44"
+                className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-44"
               >
                 <option value="all">
                   All Machines ({filterTotals.all.count})
@@ -1307,7 +1426,31 @@ export function SalesView() {
               </select>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Type:</span>
+              <select
+                value={hcbTypeFilter}
+                onChange={(e) => {
+                  setHcbTypeFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-44"
+              >
+                <option value="all">
+                  All HCB Types ({filterTotals.all.count})
+                </option>
+                {hcbTypes.map((t) => {
+                  const tStat = filterTotals.byHcbType[t.id] || { count: 0, blocks: 0, total: 0 };
+                  return (
+                    <option key={t.id} value={t.id}>
+                      {t.code} ({tStat.count} · {formatNumber(tStat.blocks)} blks)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Payment:</span>
               <select
                 value={statusFilter}
@@ -1315,7 +1458,7 @@ export function SalesView() {
                   setStatusFilter(e.target.value);
                   setCurrentPage(1);
                 }}
-                className="fiseha-input h-9 text-xs w-44"
+                className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-44"
               >
                 <option value="all">
                   All Statuses ({filterTotals.all.count})
@@ -1329,6 +1472,21 @@ export function SalesView() {
                 <option value="unpaid">
                   Unpaid ({filterTotals.unpaid.count} · {formatCurrency(filterTotals.unpaid.total)})
                 </option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Date:</span>
+              <select
+                value={dateSortOrder}
+                onChange={(e) => {
+                  setDateSortOrder(e.target.value as DateSortOrder);
+                  setCurrentPage(1);
+                }}
+                className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-36"
+              >
+                <option value="desc">Newest First</option>
+                <option value="asc">Oldest First</option>
               </select>
             </div>
           </div>
@@ -1391,6 +1549,7 @@ export function SalesView() {
                 setTypeFilter("all");
                 setVatFilter("all");
                 setMachineFilter("all");
+                setHcbTypeFilter("all");
                 setStatusFilter("all");
                 setSearch("");
                 setCurrentPage(1);
@@ -1436,9 +1595,14 @@ export function SalesView() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
-                  {paginatedItems.map((item) => {
+                  {paginatedItems.map((item, itemIdx) => {
                     const hcb = hcbTypes.find((t) => t.id === item.hcbTypeId);
                     const machine = item.machineId ? machines.find((m) => m.id === item.machineId) : null;
+                    const week = getSundayToSaturdayWeek(item.date);
+                    const prevWeek =
+                      itemIdx > 0 ? getSundayToSaturdayWeek(paginatedItems[itemIdx - 1].date) : null;
+                    const isNewWeek = itemIdx === 0 || prevWeek?.sundayISO !== week.sundayISO;
+                    const weekStats = weeklyStatsMap.get(week.sundayISO);
                     const itemRows =
                       item.items && item.items.length > 0
                         ? item.items
@@ -1504,6 +1668,29 @@ export function SalesView() {
 
                     return (
                       <React.Fragment key={rowKey}>
+                        {isNewWeek && (
+                          <tr
+                            className={`bg-slate-100 dark:bg-slate-800/80 ${
+                              itemIdx > 0 ? "border-t-2 border-slate-900 dark:border-slate-300" : ""
+                            }`}
+                          >
+                            <td colSpan={11} className="px-3 py-1.5 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-wide">
+                                  Week: {week.weekLabel}
+                                </span>
+                                {weekStats && (
+                                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                                    {weekStats.count} {weekStats.count === 1 ? "sale" : "sales"} ·{" "}
+                                    {formatNumber(weekStats.blocks)} blocks ·{" "}
+                                    {formatCurrency(weekStats.total)}
+                                    {weekStats.balance > 0 ? ` · Bal: ${formatCurrency(weekStats.balance)}` : ""}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
                         {itemRows.map((rowItem, rowIdx) => {
                           const rHcb = hcbTypes.find((t) => t.id === rowItem.hcb_type_id);
                           const rowQty = Number(rowItem.quantity) || 0;
@@ -1797,9 +1984,14 @@ export function SalesView() {
 
           {/* Mobile & Tablet Card List */}
           <div className="space-y-3 lg:hidden">
-            {paginatedItems.map((item) => {
+            {paginatedItems.map((item, itemIdx) => {
               const hcb = hcbTypes.find((t) => t.id === item.hcbTypeId);
               const machine = item.machineId ? machines.find((m) => m.id === item.machineId) : null;
+              const week = getSundayToSaturdayWeek(item.date);
+              const prevWeek =
+                itemIdx > 0 ? getSundayToSaturdayWeek(paginatedItems[itemIdx - 1].date) : null;
+              const isNewWeek = itemIdx === 0 || prevWeek?.sundayISO !== week.sundayISO;
+              const weekStats = weeklyStatsMap.get(week.sundayISO);
               const itemRows =
                 item.items && item.items.length > 0
                   ? item.items
@@ -1812,7 +2004,24 @@ export function SalesView() {
                     ];
               const isMultiItem = itemRows.length > 1;
               return (
-                <div key={`mobile-${item.sourceType}-${item.id}`} className="fiseha-card p-4 space-y-3">
+                <React.Fragment key={`mobile-${item.sourceType}-${item.id}`}>
+                  {isNewWeek && (
+                    <div
+                      className={`px-3 py-2 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 flex flex-wrap items-center justify-between gap-1.5 text-xs ${
+                        itemIdx > 0 ? "mt-3 border-t-2 border-t-slate-900 dark:border-t-slate-300" : ""
+                      }`}
+                    >
+                      <span className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-wide">
+                        Week: {week.weekLabel}
+                      </span>
+                      {weekStats && (
+                        <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                          {formatNumber(weekStats.blocks)} blocks · {formatCurrency(weekStats.total)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className="fiseha-card p-4 space-y-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -2039,6 +2248,7 @@ export function SalesView() {
                     )}
                   </div>
                 </div>
+                </React.Fragment>
               );
             })}
 
@@ -2129,8 +2339,12 @@ export function SalesView() {
                   <input
                     type="text"
                     required
+                    placeholder="Auto from buyer name (e.g. SAN-001)"
                     value={formData.invoice_no}
-                    onChange={(e) => setFormData({ ...formData, invoice_no: e.target.value })}
+                    onChange={(e) => {
+                      setInvoiceManuallyEdited(Boolean(e.target.value.trim()));
+                      setFormData({ ...formData, invoice_no: e.target.value });
+                    }}
                     className="fiseha-input font-mono font-bold"
                   />
                 </div>
@@ -2173,6 +2387,7 @@ export function SalesView() {
                       onChange={(e) => handleCustomerChange(e.target.value)}
                       className="fiseha-input font-bold"
                     >
+                      <option value="">-- Select Customer Profile --</option>
                       <option value="new">+ Walk-in / Type Customer Name Below</option>
                       {customers.map((c) => (
                         <option key={c.id} value={c.id}>
@@ -2203,6 +2418,12 @@ export function SalesView() {
                         onChange={(val) =>
                           setFormData((prev) => ({
                             ...prev,
+                            invoice_no:
+                              !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
+                                ? val.trim()
+                                  ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), val, 3)
+                                  : ""
+                                : prev.invoice_no,
                             customer_id: "new",
                             customer_name: val,
                           }))
@@ -2261,7 +2482,7 @@ export function SalesView() {
 
                 <div className="space-y-2">
                   {(() => {
-                    const fallbackMach = formData.machine_id || machines[0]?.id || "";
+                    const fallbackMach = formData.machine_id || "";
                     const requestedByKey = new Map<string, number>();
                     formData.items.forEach((it) => {
                       const mId = it.machine_id || fallbackMach;
@@ -2272,12 +2493,12 @@ export function SalesView() {
                     return formData.items.map((item, idx) => {
                       const itemMachineId = item.machine_id || fallbackMach;
                       const itemMachineObj = machines.find((m) => m.id === itemMachineId);
-                      const avail = getAvailableStockForType(itemMachineId, item.hcb_type_id);
+                      const avail = itemMachineId ? getAvailableStockForType(itemMachineId, item.hcb_type_id) : 0;
                       const qtyNum = Number(item.quantity) || 0;
                       const totalForKey = requestedByKey.get(`${itemMachineId}|${item.hcb_type_id}`) || 0;
                       const priceNum = Number(item.unit_price) || 0;
                       const lineTotal = qtyNum * priceNum;
-                      const exceedsStock = totalForKey > avail;
+                      const exceedsStock = Boolean(item.hcb_type_id && itemMachineId) && totalForKey > avail;
 
                       return (
                         <div
@@ -2306,10 +2527,12 @@ export function SalesView() {
                                 #{idx + 1} HCB Type *
                               </label>
                               <select
+                                required
                                 value={item.hcb_type_id}
                                 onChange={(e) => handleUpdateSaleItem(idx, { hcb_type_id: e.target.value })}
                                 className="fiseha-input font-bold"
                               >
+                                <option value="">-- Select HCB Type --</option>
                                 {hcbTypes.map((t) => (
                                   <option key={t.id} value={t.id}>
                                     {t.code} ({t.name})
@@ -2323,15 +2546,19 @@ export function SalesView() {
                                 Source Machine Line *
                               </label>
                               <select
+                                required
                                 value={itemMachineId}
                                 onChange={(e) => handleUpdateSaleItem(idx, { machine_id: e.target.value })}
                                 className="fiseha-input font-bold"
                               >
+                                <option value="">-- Select Machine --</option>
                                 {machines.map((m) => {
                                   const mAvail = getAvailableStockForType(m.id, item.hcb_type_id);
                                   return (
                                     <option key={m.id} value={m.id}>
-                                      {m.code} ({mAvail.toLocaleString()})
+                                      {item.hcb_type_id
+                                        ? `${m.code} (${mAvail.toLocaleString()})`
+                                        : m.code}
                                     </option>
                                   );
                                 })}
@@ -2386,9 +2613,15 @@ export function SalesView() {
                                   : "text-muted-foreground"
                               }`}
                             >
-                              Yard Stock ({itemMachineObj?.code || itemMachineId}):{" "}
-                              <strong className="font-mono">{avail.toLocaleString()}</strong> available
-                              {exceedsStock ? " (Insufficient!)" : ""}
+                              {item.hcb_type_id ? (
+                                <>
+                                  Yard Stock ({itemMachineObj?.code || itemMachineId}):{" "}
+                                  <strong className="font-mono">{avail.toLocaleString()}</strong> available
+                                  {exceedsStock ? " (Insufficient!)" : ""}
+                                </>
+                              ) : (
+                                "Select an HCB type to check yard stock"
+                              )}
                             </span>
                             <span className="text-muted-foreground font-mono">
                               Line Subtotal:{" "}
@@ -2432,10 +2665,12 @@ export function SalesView() {
               <div>
                 <label className="fiseha-label">Payment Terms *</label>
                 <select
+                  required
                   value={formData.payment_status}
                   onChange={(e) => setFormData({ ...formData, payment_status: e.target.value as any })}
                   className="fiseha-input font-bold"
                 >
+                  <option value="">-- Select Payment Terms --</option>
                   <option value="full">Paid in Full</option>
                   <option value="partial">Partial Payment</option>
                   <option value="unpaid">Unpaid / On Credit Account</option>
@@ -2462,10 +2697,12 @@ export function SalesView() {
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
                   <select
+                    required
                     value={formData.payment_method}
                     onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as any })}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Payment Method --</option>
                     <option value="Cash">Cash</option>
                     <option value="Transfer">Bank Transfer</option>
                   </select>
@@ -2598,10 +2835,12 @@ export function SalesView() {
               <div>
                 <label className="fiseha-label">Customer Account *</label>
                 <select
+                  required
                   value={receiveCustId}
                   onChange={(e) => setReceiveCustId(e.target.value)}
                   className="fiseha-input font-bold"
                 >
+                  <option value="">-- Select Customer --</option>
                   {customersWithStats.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name} {c.phone ? `(${c.phone})` : ""}
@@ -2619,28 +2858,43 @@ export function SalesView() {
                 </div>
               )}
 
-              <div>
-                <label className="fiseha-label">Payment Amount (ETB) *</label>
-                <input
-                  type="number"
-                  step="any"
-                  min="1"
-                  required
-                  placeholder="e.g. 5000"
-                  value={receiveAmount}
-                  onChange={(e) => setReceiveAmount(e.target.value as any)}
-                  className="fiseha-input font-mono font-bold text-base"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="fiseha-label">REC # (Receipt No.) *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="REC-001"
+                    value={receiveRecNo}
+                    onChange={(e) => setReceiveRecNo(e.target.value)}
+                    className="fiseha-input font-mono font-bold uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="fiseha-label">Payment Amount (ETB) *</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    required
+                    placeholder="e.g. 5000"
+                    value={receiveAmount}
+                    onChange={(e) => setReceiveAmount(e.target.value as any)}
+                    className="fiseha-input font-mono font-bold text-base"
+                  />
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
                   <select
+                    required
                     value={receiveMethod}
                     onChange={(e) => setReceiveMethod(e.target.value as any)}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Payment Method --</option>
                     <option value="Cash">Cash</option>
                     <option value="Transfer">Bank Transfer</option>
                   </select>

@@ -16,6 +16,23 @@ export default defineConfig(() => {
       __APP_VERSION__: JSON.stringify(appVersion),
     },
     plugins: [
+      {
+        name: 'pwa-hmr-disabled-guard',
+        apply: 'serve',
+        enforce: 'pre',
+        resolveId(id) {
+          if (process.env.DISABLE_HMR === 'true' && id.includes('pwa-entry-point-loaded')) {
+            return '\0pwa-entry-point-noop';
+          }
+          return null;
+        },
+        load(id) {
+          if (id === '\0pwa-entry-point-noop') {
+            return 'export default function registerDevSW() {}\n';
+          }
+          return null;
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({

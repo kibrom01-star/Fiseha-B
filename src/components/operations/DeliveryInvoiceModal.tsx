@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useData } from "../../context/DataContext";
-import { formatCurrency, formatNumber, formatDateWithDay, formatGregorianDateWithDay } from "../../lib/format";
+import {
+  formatCurrency,
+  formatNumber,
+  formatDateWithDay,
+  formatGregorianDateWithDay,
+  getSequentialInvoiceBatch,
+  getNextCustomerInvoiceNumber,
+} from "../../lib/format";
 import { amountInEnglishWords } from "../../lib/amountInWords";
 import { normalizeLegacyHcbDescription, getCompanyPrintDetails } from "../../lib/constants";
 
@@ -47,6 +54,23 @@ export interface DeliveryInvoiceData {
   dispatcherName?: string;
   loadedFrom?: string;
   notes?: string;
+  isBlankTemplate?: boolean;
+}
+
+export function createBlankDirectSaleTemplate(
+  customer?: { name?: string; phone?: string; tin?: string; address?: string },
+  invoiceNo?: string
+): DeliveryInvoiceData {
+  return {
+    isBlankTemplate: true,
+    invoiceNo: invoiceNo?.trim() || "",
+    date: "",
+    customerName: customer?.name?.trim() || "",
+    customerPhone: customer?.phone?.trim() || "",
+    customerTin: customer?.tin?.trim() || "",
+    deliveryLocation: customer?.address?.trim() || "",
+    quantity: 0,
+  };
 }
 
 interface DeliveryInvoiceModalProps {
@@ -75,8 +99,9 @@ function formatProductDescription(code?: string, desc?: string): string {
 }
 
 export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProps) {
-  const { company } = useData();
+  const { company, sales } = useData();
   const [printMode, setPrintMode] = useState<"three" | "two" | "single">("three");
+  const [blankInvoiceCount, setBlankInvoiceCount] = useState<1 | 2 | 3 | 4>(1);
 
   // Isolate printable modal during window.print()
   useEffect(() => {
@@ -128,6 +153,27 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
     address: companyAddress,
     tin: companyTin,
   } = getCompanyPrintDetails(company);
+  const isBlank = Boolean(data.isBlankTemplate);
+  const effectiveCustomerName = isBlank ? data.customerName?.trim() || "" : data.customerName;
+  const startingBlankInvoiceNo = isBlank
+    ? data.invoiceNo?.trim() ||
+      getNextCustomerInvoiceNumber(
+        sales.map((s) => s.invoice_no),
+        effectiveCustomerName,
+        3
+      )
+    : data.invoiceNo || "DEL-INV";
+  const batchInvoiceNos = isBlank
+    ? getSequentialInvoiceBatch(startingBlankInvoiceNo, blankInvoiceCount)
+    : [data.invoiceNo || "DEL-INV"];
+  const sheetsToRender = batchInvoiceNos.flatMap((invNo, batchIdx) =>
+    copiesToRender.map((copyLabel, copyIdx) => ({
+      invNo,
+      batchIdx,
+      copyLabel,
+      copyIdx,
+    }))
+  );
 
   const derivedLoadedFrom = (() => {
     if (data.loadedFrom?.trim()) return data.loadedFrom.trim();
@@ -149,295 +195,560 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
       .join(" · ");
   })();
 
-  const renderInvoiceSheet = (copyLabel: string, index: number, totalCopies: number) => {
-    const isLastCopy = index === totalCopies - 1;
-    const showLoadedFrom = printMode === "single" || copyLabel.toUpperCase().includes("PAD");
+  const renderInvoiceSheet = (
+    copyLabel: string,
+    index: number,
+    totalSheets: number,
+    sheetInvoiceNo?: string
+  ) => {
+    const isLastCopy = index === totalSheets - 1;
+    const upperCopyLabel = copyLabel.toUpperCase();
+    const showLoadedFrom = printMode === "single" || upperCopyLabel.includes("PAD");
+    const isCustomerCopy = upperCopyLabel.includes("CUSTOMER");
+    let watermarkText = "";
+    if (!isCustomerCopy) {
+      watermarkText = "COPY";
+    }
+
+    if (isBlank) {
+      return (
+        <div
+          key={`${sheetInvoiceNo || "blank"}-${copyLabel}-${index}`}
+          id={index === 0 ? "printable-document-sheet" : undefined}
+          className={`printable-document-copy p-5 sm:p-6 bg-white text-slate-950 relative overflow-hidden shadow-none ${
+            !isLastCopy ? "printable-copy-break" : ""
+          }`}
+        >
+          {watermarkText && (
+            <div
+              aria-hidden="true"
+              className="invoice-diagonal-watermark absolute inset-0 flex items-center justify-center pointer-events-none z-0 overflow-hidden select-none"
+            >
+              <span
+                className="invoice-diagonal-watermark-text block font-black uppercase text-center whitespace-nowrap"
+                style={{
+                  transform: "rotate(-32deg)",
+                  fontSize: "clamp(2.25rem, 6vw, 3.4rem)",
+                  lineHeight: 1.05,
+                  letterSpacing: "0.14em",
+                  color: "#bfc8d4",
+                }}
+              >
+                {watermarkText}
+              </span>
+            </div>
+          )}
+          <div className="relative z-10 space-y-3.5">
+            {/* Header */}
+            <div className="border-b-2 border-slate-900 pb-3 space-y-2.5">
+              <div className="text-center space-y-1">
+                <h1 className="text-2xl sm:text-3xl font-black text-slate-950 uppercase tracking-tight font-serif">
+                  {companyName}
+                </h1>
+                <p className="text-sm sm:text-base text-slate-900 font-sans font-bold">
+                  Tel: {companyPhone} · {companyAddress}
+                </p>
+                {companyTin && (
+                  <p className="text-sm sm:text-base text-slate-950 font-mono font-black tracking-wide">
+                    TIN: {companyTin}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-baseline justify-between gap-4 pt-2 border-t border-slate-400">
+                <h2 className="text-sm sm:text-base font-black text-slate-950 font-sans tracking-wider uppercase">
+                  DIRECT SALE INVOICE
+                </h2>
+                <div className="text-right">
+                  <p className="text-lg sm:text-xl font-black text-slate-950 font-mono tracking-tight leading-none">
+                    #{sheetInvoiceNo ? sheetInvoiceNo : "______-__________"}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Blank Info Grid (Customer Card + Invoice # Pre-filled when opened from Customer) */}
+            <div className="grid grid-cols-2 gap-4 text-xs border-b border-slate-400 pb-3">
+              <div className="space-y-2">
+                <div>
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">
+                    Deliver To / Customer Name:
+                  </span>
+                  {effectiveCustomerName ? (
+                    <p className="text-sm sm:text-base font-black text-slate-950 mt-0.5">
+                      {effectiveCustomerName}
+                    </p>
+                  ) : (
+                    <div className="h-5 border-b border-slate-700 w-full" />
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <span className="text-[11px] uppercase font-bold text-slate-700 block">Tel:</span>
+                    {data.customerPhone ? (
+                      <p className="text-xs font-mono font-bold text-slate-950 mt-0.5">
+                        {data.customerPhone}
+                      </p>
+                    ) : (
+                      <div className="h-4 border-b border-slate-700 w-full" />
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-[11px] uppercase font-bold text-slate-700 block">Customer TIN:</span>
+                    {data.customerTin ? (
+                      <p className="text-xs font-mono font-bold text-slate-950 mt-0.5">
+                        {data.customerTin}
+                      </p>
+                    ) : (
+                      <div className="h-4 border-b border-slate-700 w-full" />
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">
+                    Delivery Site / Address:
+                  </span>
+                  {data.deliveryLocation ? (
+                    <p className="text-xs font-bold text-slate-900 mt-0.5">
+                      {data.deliveryLocation}
+                    </p>
+                  ) : (
+                    <div className="h-5 border-b border-slate-700 w-full" />
+                  )}
+                </div>
+              </div>
+
+              <div className="text-right space-y-2">
+                <div>
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">
+                    Date (GC / EC):
+                  </span>
+                  <p className="text-xs font-mono font-bold text-slate-900 mt-1">
+                    ____ / ____ / 20____ &nbsp; (EC: ____ / ____ / ____)
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Empty 4-Row Writable Table */}
+            <div className="space-y-2">
+              <table className="w-full text-xs text-left border border-slate-900 bg-transparent">
+                <thead className="bg-transparent text-slate-950 font-black border-b-2 border-slate-900 uppercase text-[11px]">
+                  <tr>
+                    <th className="py-2 px-2.5 border-r border-slate-400 w-10">No.</th>
+                    <th className="py-2 px-3 border-r border-slate-400">HCB Block Type / Description</th>
+                    <th className="py-2 px-3 border-r border-slate-400 text-right w-24">Qty (Blocks)</th>
+                    <th className="py-2 px-3 border-r border-slate-400 text-right w-24">Unit Price</th>
+                    <th className="py-2 px-3 text-right w-28">Total Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-400 bg-transparent">
+                  {[1, 2, 3, 4].map((rowNum) => (
+                    <tr key={rowNum} className="h-9 bg-transparent">
+                      <td className="py-2 px-2.5 font-bold font-mono border-r border-slate-400 text-center">
+                        {rowNum}
+                      </td>
+                      <td className="py-2 px-3 border-r border-slate-400" />
+                      <td className="py-2 px-3 border-r border-slate-400" />
+                      <td className="py-2 px-3 border-r border-slate-400" />
+                      <td className="py-2 px-3" />
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-transparent font-bold border-t-2 border-slate-900 h-9">
+                    <td colSpan={2} className="py-2 px-3 text-slate-950 uppercase text-[11px] border-r border-slate-400">
+                      Total Load
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono text-slate-900 border-r border-slate-400">
+                      &nbsp;
+                    </td>
+                    <td className="py-2 px-3 text-right text-slate-950 text-[11px] uppercase border-r border-slate-400">
+                      Total:
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono text-slate-900">
+                      &nbsp;
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+
+              <div className="px-3 py-2 border border-slate-900 bg-transparent text-xs">
+                <div className="flex items-end gap-2">
+                  <span className="text-[11px] uppercase font-bold text-slate-800 shrink-0">
+                    Amount in Words:
+                  </span>
+                  <div className="flex-1 h-4 border-b border-slate-700" />
+                </div>
+              </div>
+            </div>
+
+            {/* Blank Transport & Logistics Box */}
+            <div className="p-3 border border-slate-900 bg-transparent text-xs space-y-2.5">
+              <span className="text-[11px] uppercase font-bold text-slate-700 block">
+                Transport &amp; Delivery Logistics
+              </span>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <span className="text-[11px] text-slate-700 block">Truck License Plate:</span>
+                  <div className="h-5 border-b border-slate-700 w-full" />
+                </div>
+                <div>
+                  <span className="text-[11px] text-slate-700 block">Driver / Transporter:</span>
+                  <div className="h-5 border-b border-slate-700 w-full" />
+                </div>
+                <div>
+                  <span className="text-[11px] text-slate-700 block">Prepared / Released By:</span>
+                  <div className="h-5 border-b border-slate-700 w-full" />
+                </div>
+              </div>
+              <div className="pt-1 border-t border-slate-300 flex items-end gap-2 text-xs text-slate-900">
+                <span className="font-bold text-slate-950 shrink-0">Notes:</span>
+                <div className="flex-1 h-4 border-b border-slate-700" />
+              </div>
+            </div>
+
+            {/* Signatures Section */}
+            <div className="pt-4 border-t border-slate-400 grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-5 text-[11px] text-slate-800 font-sans">
+              <div>
+                <p className="font-bold text-slate-950 uppercase">Issued By ({companyName})</p>
+                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
+                <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+              </div>
+              <div>
+                <p className="font-bold text-slate-950 uppercase">Transporter / Driver</p>
+                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
+                <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+              </div>
+              <div>
+                <p className="font-bold text-slate-950 uppercase">Site Delivery Receiver</p>
+                <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1" />
+                <p className="text-[10px] text-slate-700 mt-0.5">Receiver Name</p>
+                <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1.5" />
+                <p className="text-[10px] text-slate-700 mt-0.5">Signature &amp; Date</p>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="pt-2 border-t border-slate-400 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <p className="text-slate-800 font-semibold">
+                <span className="font-bold text-slate-950">Dist:</span> {distributionNote}
+              </p>
+              <span className="px-2.5 py-0.5 border-2 border-slate-900 bg-transparent text-slate-950 font-black uppercase tracking-wider shrink-0">
+                {copyLabel}
+              </span>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div
         key={`${copyLabel}-${index}`}
         id={index === 0 ? "printable-document-sheet" : undefined}
-        className={`printable-document-copy p-5 sm:p-6 bg-white text-slate-950 space-y-4 shadow-none ${
+        className={`printable-document-copy p-5 sm:p-6 bg-white text-slate-950 relative overflow-hidden shadow-none ${
           !isLastCopy ? "printable-copy-break" : ""
         }`}
       >
-        {/* Header: Centered Company Name, Phone & Address, TIN (Larger Print Typography, No Background Graphics) */}
-        <div className="border-b-2 border-slate-900 pb-3 space-y-2.5">
-          <div className="text-center space-y-1">
-            <h1 className="text-2xl sm:text-3xl font-black text-slate-950 uppercase tracking-tight font-serif">
-              {companyName}
-            </h1>
-            <p className="text-sm sm:text-base text-slate-900 font-sans font-bold">
-              Tel: {companyPhone} · {companyAddress}
-            </p>
-            {companyTin && (
-              <p className="text-sm sm:text-base text-slate-950 font-mono font-black tracking-wide">
-                TIN: {companyTin}
-              </p>
-            )}
+        {watermarkText && (
+          <div
+            aria-hidden="true"
+            className="invoice-diagonal-watermark absolute inset-0 flex items-center justify-center pointer-events-none z-0 overflow-hidden select-none"
+          >
+            <span
+              className="invoice-diagonal-watermark-text block font-black uppercase text-center whitespace-nowrap"
+              style={{
+                transform: "rotate(-32deg)",
+                fontSize: "clamp(2.25rem, 6vw, 3.4rem)",
+                lineHeight: 1.05,
+                letterSpacing: "0.14em",
+                color: "#bfc8d4",
+              }}
+            >
+              {watermarkText}
+            </span>
           </div>
-
-          <div className="flex items-baseline justify-between gap-4 pt-2 border-t border-slate-400">
-            <h2 className="text-sm sm:text-base font-black text-slate-950 font-sans tracking-wider uppercase">
-              DELIVERY INVOICE
-            </h2>
-            <div className="text-right">
-              <p className="text-xl sm:text-2xl font-black text-slate-950 font-mono tracking-tight leading-none">
-                #{data.invoiceNo || "DEL-INV"}
+        )}
+        <div className="relative z-10 space-y-4">
+          {/* Header: Centered Company Name, Phone & Address, TIN (Larger Print Typography, No Background Graphics) */}
+          <div className="border-b-2 border-slate-900 pb-3 space-y-2.5">
+            <div className="text-center space-y-1">
+              <h1 className="text-2xl sm:text-3xl font-black text-slate-950 uppercase tracking-tight font-serif">
+                {companyName}
+              </h1>
+              <p className="text-sm sm:text-base text-slate-900 font-sans font-bold">
+                Tel: {companyPhone} · {companyAddress}
               </p>
-              {data.tripNumber && (
-                <p className="text-xs text-slate-800 font-bold mt-1">
-                  Trip #{data.tripNumber}
+              {companyTin && (
+                <p className="text-sm sm:text-base text-slate-950 font-mono font-black tracking-wide">
+                  TIN: {companyTin}
                 </p>
               )}
             </div>
-          </div>
-        </div>
 
-        {/* Document Info Grid */}
-        <div className="grid grid-cols-2 gap-4 text-xs border-b border-slate-400 pb-3">
-          <div className="space-y-1">
-            <span className="text-[11px] uppercase font-bold text-slate-700 block">Deliver To / Customer:</span>
-            <p className="text-base font-black text-slate-950">{data.customerName}</p>
-            {data.customerPhone && (
-              <p className="text-xs sm:text-sm text-slate-900 font-bold font-mono">Tel: {data.customerPhone}</p>
-            )}
-            {data.customerTin && (
-              <p className="text-xs sm:text-sm text-slate-900 font-bold font-mono">TIN: {data.customerTin}</p>
-            )}
-            {data.deliveryLocation?.trim() && (
-              <div className="pt-0.5">
-                <span className="text-[11px] uppercase font-bold text-slate-700 block">Delivery Site / Address:</span>
-                <p className="text-xs sm:text-sm font-bold text-slate-900">
-                  {data.deliveryLocation.trim()}
+            <div className="flex items-baseline justify-between gap-4 pt-2 border-t border-slate-400">
+              <h2 className="text-sm sm:text-base font-black text-slate-950 font-sans tracking-wider uppercase">
+                DELIVERY INVOICE
+              </h2>
+              <div className="text-right">
+                <p className="text-xl sm:text-2xl font-black text-slate-950 font-mono tracking-tight leading-none">
+                  #{data.invoiceNo || "DEL-INV"}
                 </p>
+                {data.tripNumber && (
+                  <p className="text-xs text-slate-800 font-bold mt-1">
+                    Trip #{data.tripNumber}
+                  </p>
+                )}
               </div>
-            )}
-          </div>
-
-          <div className="text-right space-y-1.5">
-            <div>
-              <span className="text-[11px] uppercase font-bold text-slate-700 block">Dispatch Date:</span>
-              <p className="text-xs sm:text-sm font-bold text-slate-950">{formatGregorianDateWithDay(data.date)}</p>
-              <p className="text-xs text-slate-800 font-semibold">EC: {formatDateWithDay(data.date)}</p>
             </div>
-            {data.orderNumber && (
-              <div className="mt-1">
-                <span className="text-[11px] uppercase font-bold text-slate-700 block">Contract / Order Ref:</span>
-                <p className="text-xs sm:text-sm font-mono font-bold text-slate-950">{data.orderNumber}</p>
+          </div>
+
+          {/* Document Info Grid */}
+          <div className="grid grid-cols-2 gap-4 text-xs border-b border-slate-400 pb-3">
+            <div className="space-y-1">
+              <span className="text-[11px] uppercase font-bold text-slate-700 block">Deliver To / Customer:</span>
+              <p className="text-base font-black text-slate-950">{data.customerName}</p>
+              {data.customerPhone && (
+                <p className="text-xs sm:text-sm text-slate-900 font-bold font-mono">Tel: {data.customerPhone}</p>
+              )}
+              {data.customerTin && (
+                <p className="text-xs sm:text-sm text-slate-900 font-bold font-mono">TIN: {data.customerTin}</p>
+              )}
+              {data.deliveryLocation?.trim() && (
+                <div className="pt-0.5">
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">Delivery Site / Address:</span>
+                  <p className="text-xs sm:text-sm font-bold text-slate-900">
+                    {data.deliveryLocation.trim()}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="text-right space-y-1.5">
+              <div>
+                <span className="text-[11px] uppercase font-bold text-slate-700 block">Dispatch Date:</span>
+                <p className="text-xs sm:text-sm font-bold text-slate-950">{formatGregorianDateWithDay(data.date)}</p>
+                <p className="text-xs text-slate-800 font-semibold">EC: {formatDateWithDay(data.date)}</p>
               </div>
-            )}
-            {data.fsNo?.trim() && (
-              <div className="mt-1">
-                <span className="text-[11px] uppercase font-bold text-slate-700 block">Commercial Invoice (FS No #):</span>
-                <p className="text-xs sm:text-sm font-mono font-bold text-slate-950">{data.fsNo.trim()}</p>
+              {data.orderNumber && (
+                <div className="mt-1">
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">Contract / Order Ref:</span>
+                  <p className="text-xs sm:text-sm font-mono font-bold text-slate-950">{data.orderNumber}</p>
+                </div>
+              )}
+              {data.fsNo?.trim() && (
+                <div className="mt-1">
+                  <span className="text-[11px] uppercase font-bold text-slate-700 block">Commercial Invoice (FS No #):</span>
+                  <p className="text-xs sm:text-sm font-mono font-bold text-slate-950">{data.fsNo.trim()}</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Itemized Delivery Table (No Background Shading) */}
+          <div className="space-y-2">
+            <table className="w-full text-xs text-left border border-slate-900 bg-transparent">
+              <thead className="bg-transparent text-slate-950 font-black border-b-2 border-slate-900 uppercase text-[11px]">
+                <tr>
+                  <th className="py-2 px-3 border-r border-slate-300">Item #</th>
+                  <th className="py-2 px-3 border-r border-slate-300">Product Description</th>
+                  <th className="py-2 px-3 text-right border-r border-slate-300">Dispatched Qty</th>
+                  <th className="py-2 px-3 text-right border-r border-slate-300">Unit Price</th>
+                  <th className="py-2 px-3 text-right">Total Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-300 bg-transparent">
+                {lineItems.map((item, rowIdx) => {
+                  const lineDesc = formatProductDescription(item.hcbTypeCode, item.hcbDescription);
+                  const lineAmount =
+                    item.totalPrice ?? (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0);
+                  return (
+                    <tr key={`${item.hcbTypeCode || "item"}-${rowIdx}`} className="bg-transparent">
+                      <td className="py-2 px-3 font-bold font-mono border-r border-slate-300">{rowIdx + 1}</td>
+                      <td className="py-2 px-3 border-r border-slate-300">
+                        <div className="font-bold text-slate-950">{lineDesc}</div>
+                        {item.hcbTypeName && item.hcbTypeName !== item.hcbTypeCode && (
+                          <div className="text-[11px] text-slate-700">{item.hcbTypeName}</div>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right font-black tabular-nums text-slate-950 border-r border-slate-300">
+                        {formatNumber(item.quantity)} blocks
+                      </td>
+                      <td className="py-2 px-3 text-right tabular-nums text-slate-900 font-semibold border-r border-slate-300">
+                        {item.unitPrice ? formatCurrency(item.unitPrice) : "—"}
+                      </td>
+                      <td className="py-2 px-3 text-right font-black tabular-nums text-slate-950">
+                        {lineAmount ? formatCurrency(lineAmount) : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr className="bg-transparent font-bold border-t-2 border-slate-900">
+                  <td colSpan={2} className="py-2 px-3 text-slate-900 uppercase text-[11px] border-r border-slate-300">
+                    Total Dispatched Load ({lineItems.length} {lineItems.length === 1 ? "Item" : "Items"})
+                  </td>
+                  <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black border-r border-slate-300">
+                    {formatNumber(totalQty)} blocks
+                  </td>
+                  <td className="py-2 px-3 text-right text-slate-900 text-[11px] uppercase border-r border-slate-300">
+                    Total:
+                  </td>
+                  <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black text-sm">
+                    {totalAmount ? formatCurrency(totalAmount) : "—"}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+
+            {/* Amount in Words */}
+            <div className="px-3 py-2 border border-slate-900 bg-transparent text-xs flex flex-wrap items-baseline gap-1.5">
+              <span className="text-[11px] uppercase font-bold text-slate-800">Amount in Words:</span>
+              <span className="font-bold text-slate-950">
+                {totalAmount > 0 ? amountInEnglishWords(totalAmount) : "—"}
+              </span>
+            </div>
+          </div>
+
+          {/* Order Progress Note if Applicable (Per HCB Block Type) */}
+          {data.orderProgressByType && data.orderProgressByType.length > 0 ? (
+            <div className="p-2.5 border border-slate-900 bg-transparent text-xs space-y-1.5">
+              <span className="font-semibold text-slate-800 block">Contract Order Progress:</span>
+              <div className="space-y-1">
+                {data.orderProgressByType.map((prog, progIdx) => (
+                  <div
+                    key={`${prog.hcbTypeCode}-${progIdx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 font-mono font-bold text-slate-950"
+                  >
+                    <span>{prog.hcbTypeCode}</span>
+                    <span>
+                      {formatNumber(prog.dispatchedQty)} of {formatNumber(prog.orderTotalQty)} blocks {prog.hcbTypeCode}{" "}
+                      {prog.remainingQty > 0 ? (
+                        <span className="text-slate-700 font-normal">
+                          ({formatNumber(prog.remainingQty)} blocks remaining)
+                        </span>
+                      ) : (
+                        <span className="text-slate-950 font-bold">(Completed)</span>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            data.remainingQty !== undefined &&
+            data.orderTotalQty !== undefined && (
+              <div className="p-2.5 border border-slate-900 bg-transparent text-xs flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-800">Contract Order Progress:</span>
+                <span className="font-mono font-bold text-slate-950">
+                  {formatNumber(Math.max(0, data.orderTotalQty - data.remainingQty))} of{" "}
+                  {formatNumber(data.orderTotalQty)} blocks
+                  {data.hcbTypeCode ? ` ${data.hcbTypeCode}` : ""}
+                  {data.remainingQty > 0 ? (
+                    <span className="text-slate-700 ml-1.5 font-normal">
+                      ({formatNumber(data.remainingQty)} blocks remaining)
+                    </span>
+                  ) : (
+                    <span className="text-slate-950 ml-1.5 font-bold">(Completed)</span>
+                  )}
+                </span>
+              </div>
+            )
+          )}
+
+          {/* Transport & Haulage Logistics (No Background Shading) */}
+          <div className="p-3 border border-slate-900 bg-transparent text-xs space-y-1.5">
+            <span className="text-[11px] uppercase font-bold text-slate-700 block">
+              Transport &amp; Dispatch Logistics
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div>
+                <span className="text-[11px] text-slate-700 block">Truck License Plate:</span>
+                <span className="font-mono font-bold text-slate-950">
+                  {data.truckPlate || "—"}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-700 block">Driver / Transporter:</span>
+                <span className="font-semibold text-slate-950">
+                  {data.driverName || "—"}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-700 block">Plant Gate Dispatcher:</span>
+                <span className="font-semibold text-slate-950">
+                  {data.dispatcherName || "Rozi"}
+                </span>
+              </div>
+            </div>
+            {(() => {
+              const isDispatchInvoice = Boolean(data.orderNumber || data.tripNumber);
+              const dispatchPrefix = isDispatchInvoice
+                ? `Trip #${data.tripNumber || 1}${data.orderNumber ? ` for order ${data.orderNumber}` : ""}`
+                : "";
+              const rawNotes = (data.notes || "").trim();
+              const cleanedExtraNotes = isDispatchInvoice
+                ? rawNotes
+                    .replace(/^Trip\s*#\d+\s+for\s+Order\s+[^\s.]+\.?\s*(?:Truck:\s*[^.]*\.\s*Driver:\s*[^.]*\.\s*)?/i, "")
+                    .trim()
+                : rawNotes;
+
+              if (!dispatchPrefix && !cleanedExtraNotes) return null;
+
+              return (
+                <div className="pt-1 border-t border-slate-300 text-xs text-slate-800">
+                  <span className="font-bold text-slate-950">Trip Note: </span>
+                  {dispatchPrefix && (
+                    <span className="font-semibold text-slate-950">{dispatchPrefix}</span>
+                  )}
+                  {cleanedExtraNotes && (
+                    <span>{dispatchPrefix ? ` — ${cleanedExtraNotes}` : cleanedExtraNotes}</span>
+                  )}
+                </div>
+              );
+            })()}
+            {showLoadedFrom && (
+              <div className="pt-1 border-t border-slate-300 text-xs text-slate-900">
+                <span className="font-bold text-slate-950">Loaded From: </span>
+                <span className="font-mono font-bold text-slate-950">
+                  {derivedLoadedFrom || "M1, M2 (________)"}
+                </span>
               </div>
             )}
           </div>
-        </div>
 
-        {/* Itemized Delivery Table (No Background Shading) */}
-        <div className="space-y-2">
-          <table className="w-full text-xs text-left border border-slate-900">
-            <thead className="bg-white text-slate-950 font-black border-b-2 border-slate-900 uppercase text-[11px]">
-              <tr>
-                <th className="py-2 px-3 border-r border-slate-300">Item #</th>
-                <th className="py-2 px-3 border-r border-slate-300">Product Description</th>
-                <th className="py-2 px-3 text-right border-r border-slate-300">Dispatched Qty</th>
-                <th className="py-2 px-3 text-right border-r border-slate-300">Unit Price</th>
-                <th className="py-2 px-3 text-right">Total Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-300">
-              {lineItems.map((item, rowIdx) => {
-                const lineDesc = formatProductDescription(item.hcbTypeCode, item.hcbDescription);
-                const lineAmount =
-                  item.totalPrice ?? (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0);
-                return (
-                  <tr key={`${item.hcbTypeCode || "item"}-${rowIdx}`}>
-                    <td className="py-2 px-3 font-bold font-mono border-r border-slate-300">{rowIdx + 1}</td>
-                    <td className="py-2 px-3 border-r border-slate-300">
-                      <div className="font-bold text-slate-950">{lineDesc}</div>
-                      {item.hcbTypeName && item.hcbTypeName !== item.hcbTypeCode && (
-                        <div className="text-[11px] text-slate-700">{item.hcbTypeName}</div>
-                      )}
-                    </td>
-                    <td className="py-2 px-3 text-right font-black tabular-nums text-slate-950 border-r border-slate-300">
-                      {formatNumber(item.quantity)} blocks
-                    </td>
-                    <td className="py-2 px-3 text-right tabular-nums text-slate-900 font-semibold border-r border-slate-300">
-                      {item.unitPrice ? formatCurrency(item.unitPrice) : "—"}
-                    </td>
-                    <td className="py-2 px-3 text-right font-black tabular-nums text-slate-950">
-                      {lineAmount ? formatCurrency(lineAmount) : "—"}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-            <tfoot>
-              <tr className="bg-white font-bold border-t-2 border-slate-900">
-                <td colSpan={2} className="py-2 px-3 text-slate-900 uppercase text-[11px] border-r border-slate-300">
-                  Total Dispatched Load ({lineItems.length} {lineItems.length === 1 ? "Item" : "Items"})
-                </td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black border-r border-slate-300">
-                  {formatNumber(totalQty)} blocks
-                </td>
-                <td className="py-2 px-3 text-right text-slate-900 text-[11px] uppercase border-r border-slate-300">
-                  Total:
-                </td>
-                <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black text-sm">
-                  {totalAmount ? formatCurrency(totalAmount) : "—"}
-                </td>
-              </tr>
-            </tfoot>
-          </table>
+          {/* Signatures Section: Factory Dispatcher, Transporter/Driver, Site Delivery Receiver */}
+          <div className="pt-5 border-t border-slate-400 grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-5 text-[11px] text-slate-800 font-sans">
+            <div>
+              <p className="font-bold text-slate-950 uppercase">Dispatched By ({companyName})</p>
+              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
+              <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+            </div>
+            <div>
+              <p className="font-bold text-slate-950 uppercase">Transporter / Driver</p>
+              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
+              <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+            </div>
+            <div>
+              <p className="font-bold text-slate-950 uppercase">Site Delivery Receiver</p>
+              <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1" />
+              <p className="text-[10px] text-slate-700 mt-0.5">Receiver Name</p>
+              <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1.5" />
+              <p className="text-[10px] text-slate-700 mt-0.5">Signature &amp; Date</p>
+            </div>
+          </div>
 
-          {/* Amount in Words */}
-          <div className="px-3 py-2 border border-slate-900 bg-white text-xs flex flex-wrap items-baseline gap-1.5">
-            <span className="text-[11px] uppercase font-bold text-slate-800">Amount in Words:</span>
-            <span className="font-bold text-slate-950">
-              {totalAmount > 0 ? amountInEnglishWords(totalAmount) : "—"}
+          {/* Bottom Copy Name & Distribution Footer (Outlined label, no background fill) */}
+          <div className="pt-2.5 border-t border-slate-400 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <p className="text-slate-800 font-semibold">
+              <span className="font-bold text-slate-950">Dist:</span> {distributionNote}
+            </p>
+            <span className="px-2.5 py-0.5 border-2 border-slate-900 bg-white text-slate-950 font-black uppercase tracking-wider shrink-0">
+              {copyLabel}
             </span>
           </div>
-        </div>
-
-        {/* Order Progress Note if Applicable (Per HCB Block Type) */}
-        {data.orderProgressByType && data.orderProgressByType.length > 0 ? (
-          <div className="p-2.5 border border-slate-900 bg-white text-xs space-y-1.5">
-            <span className="font-semibold text-slate-800 block">Contract Order Progress:</span>
-            <div className="space-y-1">
-              {data.orderProgressByType.map((prog, progIdx) => (
-                <div
-                  key={`${prog.hcbTypeCode}-${progIdx}`}
-                  className="flex flex-wrap items-center justify-between gap-2 font-mono font-bold text-slate-950"
-                >
-                  <span>{prog.hcbTypeCode}</span>
-                  <span>
-                    {formatNumber(prog.dispatchedQty)} of {formatNumber(prog.orderTotalQty)} blocks {prog.hcbTypeCode}{" "}
-                    {prog.remainingQty > 0 ? (
-                      <span className="text-slate-700 font-normal">
-                        ({formatNumber(prog.remainingQty)} blocks remaining)
-                      </span>
-                    ) : (
-                      <span className="text-slate-950 font-bold">(Completed)</span>
-                    )}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : (
-          data.remainingQty !== undefined &&
-          data.orderTotalQty !== undefined && (
-            <div className="p-2.5 border border-slate-900 bg-white text-xs flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-800">Contract Order Progress:</span>
-              <span className="font-mono font-bold text-slate-950">
-                {formatNumber(Math.max(0, data.orderTotalQty - data.remainingQty))} of{" "}
-                {formatNumber(data.orderTotalQty)} blocks
-                {data.hcbTypeCode ? ` ${data.hcbTypeCode}` : ""}
-                {data.remainingQty > 0 ? (
-                  <span className="text-slate-700 ml-1.5 font-normal">
-                    ({formatNumber(data.remainingQty)} blocks remaining)
-                  </span>
-                ) : (
-                  <span className="text-slate-950 ml-1.5 font-bold">(Completed)</span>
-                )}
-              </span>
-            </div>
-          )
-        )}
-
-        {/* Transport & Haulage Logistics (No Background Shading) */}
-        <div className="p-3 border border-slate-900 bg-white text-xs space-y-1.5">
-          <span className="text-[11px] uppercase font-bold text-slate-700 block">
-            Transport &amp; Dispatch Logistics
-          </span>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <div>
-              <span className="text-[11px] text-slate-700 block">Truck License Plate:</span>
-              <span className="font-mono font-bold text-slate-950">
-                {data.truckPlate || "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-[11px] text-slate-700 block">Driver / Transporter:</span>
-              <span className="font-semibold text-slate-950">
-                {data.driverName || "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-[11px] text-slate-700 block">Plant Gate Dispatcher:</span>
-              <span className="font-semibold text-slate-950">
-                {data.dispatcherName || "Rozi"}
-              </span>
-            </div>
-          </div>
-          {(() => {
-            const isDispatchInvoice = Boolean(data.orderNumber || data.tripNumber);
-            const dispatchPrefix = isDispatchInvoice
-              ? `Trip #${data.tripNumber || 1}${data.orderNumber ? ` for order ${data.orderNumber}` : ""}`
-              : "";
-            const rawNotes = (data.notes || "").trim();
-            const cleanedExtraNotes = isDispatchInvoice
-              ? rawNotes
-                  .replace(/^Trip\s*#\d+\s+for\s+Order\s+[^\s.]+\.?\s*(?:Truck:\s*[^.]*\.\s*Driver:\s*[^.]*\.\s*)?/i, "")
-                  .trim()
-              : rawNotes;
-
-            if (!dispatchPrefix && !cleanedExtraNotes) return null;
-
-            return (
-              <div className="pt-1 border-t border-slate-300 text-xs text-slate-800">
-                <span className="font-bold text-slate-950">Trip Note: </span>
-                {dispatchPrefix && (
-                  <span className="font-semibold text-slate-950">{dispatchPrefix}</span>
-                )}
-                {cleanedExtraNotes && (
-                  <span>{dispatchPrefix ? ` — ${cleanedExtraNotes}` : cleanedExtraNotes}</span>
-                )}
-              </div>
-            );
-          })()}
-          {showLoadedFrom && (
-            <div className="pt-1 border-t border-slate-300 text-xs text-slate-900">
-              <span className="font-bold text-slate-950">Loaded From: </span>
-              <span className="font-mono font-bold text-slate-950">
-                {derivedLoadedFrom || "M1, M2 (________)"}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* Signatures Section: Factory Dispatcher, Transporter/Driver, Site Delivery Receiver */}
-        <div className="pt-5 border-t border-slate-400 grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-5 text-[11px] text-slate-800 font-sans">
-          <div>
-            <p className="font-bold text-slate-950 uppercase">Dispatched By ({companyName})</p>
-            <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-            <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
-          </div>
-          <div>
-            <p className="font-bold text-slate-950 uppercase">Transporter / Driver</p>
-            <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-            <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
-          </div>
-          <div>
-            <p className="font-bold text-slate-950 uppercase">Site Delivery Receiver</p>
-            <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1" />
-            <p className="text-[10px] text-slate-700 mt-0.5">Receiver Name</p>
-            <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1.5" />
-            <p className="text-[10px] text-slate-700 mt-0.5">Signature &amp; Date</p>
-          </div>
-        </div>
-
-        {/* Bottom Copy Name & Distribution Footer (Outlined label, no background fill) */}
-        <div className="pt-2.5 border-t border-slate-400 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <p className="text-slate-800 font-semibold">
-            <span className="font-bold text-slate-950">Dist:</span> {distributionNote}
-          </p>
-          <span className="px-2.5 py-0.5 border-2 border-slate-900 bg-white text-slate-950 font-black uppercase tracking-wider shrink-0">
-            {copyLabel}
-          </span>
         </div>
       </div>
     );
@@ -447,80 +758,131 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
     <div className="print-modal-backdrop fixed inset-0 z-[9999] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-6 bg-black/60 print:bg-white print:p-0">
       <div className="print-modal-content glass-popup w-full max-w-2xl my-auto max-h-[92vh] flex flex-col bg-slate-100 text-slate-900 rounded border border-slate-400 overflow-hidden print:bg-white print:max-h-none print:border-none print:shadow-none print:w-full">
         {/* Modal Controls Bar (Hidden during Print) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-3 sm:p-4 border-b border-slate-300 bg-white shrink-0 print:hidden no-print">
-          <div>
-            <h3 className="text-sm font-black uppercase text-slate-900 tracking-tight">
-              Delivery Invoice &amp; Gate Pass
-            </h3>
-            <p className="text-xs text-slate-600">
-              {printMode === "three"
-                ? "3 copies ready for printing (Original to Customer, 1st Copy to Accounts & 2nd Copy to Pad)"
-                : printMode === "two"
-                ? "2 copies ready for printing (Original to Customer & Copy to Pad)"
-                : "1 copy ready for printing (Original to Customer)"}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-xs font-bold">
+        <div className="p-3 sm:p-4 border-b border-slate-300 bg-white shrink-0 space-y-2.5 print:hidden no-print">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-black uppercase text-slate-900 tracking-tight">
+                {isBlank ? "Blank Direct Sale Invoice" : "Delivery Invoice & Gate Pass"}
+              </h3>
+              <p className="text-xs text-slate-600 font-mono">
+                {isBlank ? (
+                  <>
+                    {startingBlankInvoiceNo
+                      ? batchInvoiceNos.length > 1
+                        ? `${batchInvoiceNos[0]} to ${batchInvoiceNos[batchInvoiceNos.length - 1]}`
+                        : batchInvoiceNos[0]
+                      : "New Customer Blank Form"}{" "}
+                    · {blankInvoiceCount} invoice{blankInvoiceCount === 1 ? "" : "s"} ×{" "}
+                    {copiesToRender.length} cop{copiesToRender.length === 1 ? "y" : "ies"} ={" "}
+                    {sheetsToRender.length} sheet{sheetsToRender.length === 1 ? "" : "s"}
+                  </>
+                ) : printMode === "three" ? (
+                  "3 copies ready for printing (Original to Customer, 1st Copy to Accounts & 2nd Copy to Pad)"
+                ) : printMode === "two" ? (
+                  "2 copies ready for printing (Original to Customer & Copy to Pad)"
+                ) : (
+                  "1 copy ready for printing (Original to Customer)"
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setPrintMode("three")}
+                  className={`px-2.5 py-1.5 cursor-pointer transition whitespace-nowrap ${
+                    printMode === "three"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  3 Copies
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintMode("two")}
+                  className={`px-2.5 py-1.5 cursor-pointer transition border-l border-slate-300 whitespace-nowrap ${
+                    printMode === "two"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                  title="2 Copies (Customer & Pad)"
+                >
+                  2 Copies
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintMode("single")}
+                  className={`px-2.5 py-1.5 cursor-pointer transition border-l border-slate-300 whitespace-nowrap ${
+                    printMode === "single"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  1 Copy
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setPrintMode("three")}
-                className={`px-2.5 py-1.5 cursor-pointer transition ${
-                  printMode === "three"
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-700 hover:bg-slate-100"
-                }`}
+                onClick={() => {
+                  document.body.classList.add("modal-print-active");
+                  window.focus();
+                  window.print();
+                }}
+                className="px-3 py-1.5 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
               >
-                3 Copies
+                {isBlank
+                  ? `Print ${sheetsToRender.length} Sheet${sheetsToRender.length === 1 ? "" : "s"}`
+                  : printMode === "three"
+                  ? "Print 3 Copies"
+                  : printMode === "two"
+                  ? "Print 2 Copies"
+                  : "Print Delivery Invoice"}
               </button>
               <button
                 type="button"
-                onClick={() => setPrintMode("two")}
-                className={`px-2.5 py-1.5 cursor-pointer transition border-l border-slate-300 ${
-                  printMode === "two"
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-700 hover:bg-slate-100"
-                }`}
-                title="2 Copies (Customer & Pad)"
+                onClick={onClose}
+                className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-200 cursor-pointer whitespace-nowrap shrink-0"
               >
-                2 Copies (Customer &amp; Pad)
-              </button>
-              <button
-                type="button"
-                onClick={() => setPrintMode("single")}
-                className={`px-2.5 py-1.5 cursor-pointer transition border-l border-slate-300 ${
-                  printMode === "single"
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                1 Copy
+                Close
               </button>
             </div>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="px-3 py-1.5 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold transition cursor-pointer"
-            >
-              {printMode === "three"
-                ? "Print 3 Copies"
-                : printMode === "two"
-                ? "Print 2 Copies"
-                : "Print Delivery Invoice"}
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-200 cursor-pointer"
-            >
-              Close
-            </button>
           </div>
+
+          {isBlank && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold uppercase text-slate-600">
+                  Next Invoices:
+                </span>
+                <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-xs font-bold">
+                  {([1, 2, 3, 4] as const).map((cnt, idx) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setBlankInvoiceCount(cnt)}
+                      className={`px-2.5 py-1 cursor-pointer transition whitespace-nowrap ${
+                        idx > 0 ? "border-l border-slate-300" : ""
+                      } ${
+                        blankInvoiceCount === cnt
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {cnt} {cnt === 1 ? "Inv" : "Invs"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Printable Document Sheets */}
         <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-6 print:p-0 print:space-y-0 print:overflow-visible">
-          {copiesToRender.map((label, idx) => renderInvoiceSheet(label, idx, copiesToRender.length))}
+          {sheetsToRender.map((sheet, idx) =>
+            renderInvoiceSheet(sheet.copyLabel, idx, sheetsToRender.length, sheet.invNo)
+          )}
         </div>
       </div>
     </div>

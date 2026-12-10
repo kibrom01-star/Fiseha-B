@@ -87,96 +87,93 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "fc7045319218e121e8a484ed4993add4"
   }, {
     "url": "index.html",
-    "revision": "df3bf761172f23dda687bba793bfadac"
+    "revision": "d4e092477db8636a3afacc059b16b148"
   }, {
     "url": "apple-touch-icon.png",
     "revision": "69177ee73725017581adb8f679d0ad9c"
   }, {
-    "url": "assets/workbox-window.prod.es5-Bd17z0YL.js",
+    "url": "assets/priceChange-D5cqnwdE.js",
     "revision": null
   }, {
-    "url": "assets/index-ifoP6l8p.js",
+    "url": "assets/index-zmalQPrQ.js",
     "revision": null
   }, {
-    "url": "assets/index-BYvSn6mr.css",
+    "url": "assets/index-CxDb50sf.css",
     "revision": null
   }, {
-    "url": "assets/entitySuggestions-CSlmmNPw.js",
+    "url": "assets/entitySuggestions-CXm6opBQ.js",
     "revision": null
   }, {
-    "url": "assets/SettingsView-BO1Om9oo.js",
+    "url": "assets/SettingsView-Cswf5-uz.js",
     "revision": null
   }, {
-    "url": "assets/SalesView-g4NFmseO.js",
+    "url": "assets/SalesView-DlCh3G8V.js",
     "revision": null
   }, {
-    "url": "assets/PumicePurchaseView-BGNHBtXH.js",
+    "url": "assets/PumicePurchaseView-CV0dkD4U.js",
     "revision": null
   }, {
-    "url": "assets/ProformaInvoicesView-BDNVteXq.js",
+    "url": "assets/ProformaInvoicesView-CiFs9e_K.js",
     "revision": null
   }, {
-    "url": "assets/ProductionView-ChBkGArp.js",
+    "url": "assets/ProductionView-BVjI-h69.js",
     "revision": null
   }, {
-    "url": "assets/Pagination-zvsX_wZA.js",
+    "url": "assets/PriceCalculatorView-oUgru83Q.js",
     "revision": null
   }, {
-    "url": "assets/PageHeader-D_VLlr-e.js",
+    "url": "assets/Pagination-CFnZUDLk.js",
     "revision": null
   }, {
-    "url": "assets/OrdersManagementView-BCe7XeCn.js",
+    "url": "assets/PageHeader-c86WDrz9.js",
     "revision": null
   }, {
-    "url": "assets/OfficialLettersView-CdY-REhp.js",
+    "url": "assets/OrdersManagementView-7sYnLMRO.js",
     "revision": null
   }, {
-    "url": "assets/MaterialStockView-CPVNCgUs.js",
+    "url": "assets/OfficialLettersView-BTeAqBRE.js",
     "revision": null
   }, {
-    "url": "assets/MaterialPurchaseView-DGRPeHus.js",
+    "url": "assets/MaterialStockView-BLESIWp3.js",
     "revision": null
   }, {
-    "url": "assets/MachinesView-BaNOXmN5.js",
+    "url": "assets/MaterialPurchaseView-Bo_Cl8T9.js",
     "revision": null
   }, {
-    "url": "assets/LabourPayrollView-DN2VZtdj.js",
+    "url": "assets/MachinesView-CyJtRuzw.js",
     "revision": null
   }, {
-    "url": "assets/HcbStockView-BgGwzQ43.js",
+    "url": "assets/LabourPayrollView-B0GXCAfF.js",
     "revision": null
   }, {
-    "url": "assets/FinancialSummaryView-DuFU8EwU.js",
+    "url": "assets/HcbStockView-ChYpnJWS.js",
     "revision": null
   }, {
-    "url": "assets/ExpensesView-CFZzi9SX.js",
+    "url": "assets/FinancialSummaryView-yP5reFAG.js",
     "revision": null
   }, {
-    "url": "assets/EmptyState-BqpjMpr6.js",
+    "url": "assets/ExpensesView-DyWh_Qo6.js",
     "revision": null
   }, {
-    "url": "assets/DispatchesView-C8UfHhup.js",
+    "url": "assets/EmptyState-DtnJBL6Q.js",
     "revision": null
   }, {
-    "url": "assets/DataContext-CXjxyZAo.js",
+    "url": "assets/DispatchesView-CbdIlvWd.js",
     "revision": null
   }, {
-    "url": "assets/CustomersView-D3mV0fgp.js",
+    "url": "assets/CustomersView-Cndjx6xj.js",
     "revision": null
   }, {
-    "url": "assets/ConfirmDialog-Bxb_TF2B.js",
+    "url": "assets/ConfirmDialog-CVzCUE_0.js",
     "revision": null
   }, {
-    "url": "assets/CementOtherUseView-DjdWDdf1.js",
+    "url": "assets/CementOtherUseView-xnvJGuc9.js",
     "revision": null
   }, {
-    "url": "assets/Button-BoTyxDEp.js",
+    "url": "assets/Button-B3jzu1dE.js",
     "revision": null
   }, {
-    "url": "assets/Badge--cvm2wtf.js",
-    "revision": null
-  }, {
-    "url": "assets/AutocompleteInput-BSKS8wi9.js",
+    "url": "assets/Badge-DRHcIjac.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",

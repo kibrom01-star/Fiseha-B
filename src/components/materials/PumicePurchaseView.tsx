@@ -31,7 +31,14 @@ import {
   FISEHA_DRAFTS_HYDRATED_EVENT,
   loadDraft,
   saveDraft,
+  saveKvMirror,
 } from "../../lib/draftStorage";
+import { compareByDate, sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
+import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
+import {
+  computePumicePurchasePriceChanges,
+  getPumicePurchaseLivePriceComparison,
+} from "../../lib/priceChange";
 
 const PUMICE_LAST_INPUT_KEY = "fiseha_pumice_last_input_v1";
 const PUMICE_VENDORS_KEY = "fiseha_pumice_saved_vendors_v1";
@@ -107,6 +114,7 @@ function loadSavedVendors(): SavedPumiceVendor[] {
 function persistSavedVendors(list: SavedPumiceVendor[]) {
   try {
     localStorage.setItem(PUMICE_VENDORS_KEY, JSON.stringify(list));
+    saveKvMirror(PUMICE_VENDORS_KEY, list);
   } catch {
     // ignore storage quota errors
   }
@@ -174,6 +182,7 @@ export function PumicePurchaseView() {
   const [paymentFilter, setPaymentFilter] = useState<string>("all");
   const [machineFilter, setMachineFilter] = useState<string>("all");
   const [vendorFilter, setVendorFilter] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   // Saved Vendor/Supplier Directory (persisted in localStorage + merged with deliveries)
   const [savedVendors, setSavedVendors] = useState<SavedPumiceVendor[]>(() => loadSavedVendors());
@@ -216,7 +225,7 @@ export function PumicePurchaseView() {
     date: string;
     owner_name: string;
     entries: PumiceEntryRow[];
-    payment_status: "Paid" | "Partial" | "Credit";
+    payment_status: "Paid" | "Partial" | "Credit" | "";
     paid_amount: number | "";
     payment_method: "Transfer";
     reference_no: string;
@@ -227,7 +236,7 @@ export function PumicePurchaseView() {
       owner_name: "",
       entries: [
         {
-          machine_id: defaultMachineId,
+          machine_id: "",
           supplier_driver_name: "",
           truck_plate_number: "",
           material_place: "",
@@ -235,7 +244,7 @@ export function PumicePurchaseView() {
           unit_price: "",
         },
       ],
-      payment_status: "Paid",
+      payment_status: "",
       paid_amount: "",
       payment_method: "Transfer",
       reference_no: "",
@@ -245,6 +254,10 @@ export function PumicePurchaseView() {
 
   useEffect(() => {
     const handleHydrated = () => {
+      try {
+        const refreshed = loadSavedVendors();
+        if (refreshed.length > 0) setSavedVendors(refreshed);
+      } catch {}
       if (!modalOpen) {
         const d = loadDraft<any>("pumice_purchase");
         if (d?.isOpen && d.data?.formData) {
@@ -256,9 +269,21 @@ export function PumicePurchaseView() {
         }
       }
     };
+    const handleRestored = () => {
+      setSavedVendors(loadSavedVendors());
+    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    return () => window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    return () => {
+      window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    };
   }, [modalOpen]);
+
+  const priceChangeMap = useMemo(
+    () => computePumicePurchasePriceChanges(pumicePurchases),
+    [pumicePurchases]
+  );
 
   useEffect(() => {
     if (!modalOpen) return;
@@ -285,7 +310,7 @@ export function PumicePurchaseView() {
     truck_plate_number: "",
     material_place: "",
     default_unit_price: "" as unknown as number,
-    machine_id: defaultMachineId,
+    machine_id: "",
   });
 
   const [formError, setFormError] = useState<string | null>(null);
@@ -314,7 +339,7 @@ export function PumicePurchaseView() {
 
   const livePaidAmount = useMemo(() => {
     if (formData.payment_status === "Paid") return liveTotalPrice;
-    if (formData.payment_status === "Credit") return 0;
+    if (formData.payment_status === "Credit" || !formData.payment_status) return 0;
     return Math.min(liveTotalPrice, Math.max(0, Number(formData.paid_amount) || 0));
   }, [formData.payment_status, formData.paid_amount, liveTotalPrice]);
 
@@ -496,23 +521,33 @@ export function PumicePurchaseView() {
     if (!ledgerVendorName) return null;
     const cleanKey = normalizeEntityKey(ledgerVendorName);
     const summary = vendorList.find((v) => normalizeEntityKey(v.vendor_name) === cleanKey);
-    const purchases = pumicePurchases.filter((p: PumicePurchase) => normalizeEntityKey(getVendorName(p)) === cleanKey);
+    const purchases = sortByDateOrder(
+      pumicePurchases.filter((p: PumicePurchase) => normalizeEntityKey(getVendorName(p)) === cleanKey),
+      (p) => p.date,
+      "desc",
+      (p) => p.created_at
+    );
     const unpaidPurchases = purchases.filter((p: PumicePurchase) => getPurchasePaymentInfo(p).balance > 0);
     const purchaseIds = new Set(purchases.map((p) => p.id));
 
-    const recordedPayments = supplierPayments.filter((sp: SupplierPayment) => {
-      if (sp.purchase_id && purchaseIds.has(sp.purchase_id)) return true;
-      const spKey = normalizeEntityKey(sp.supplier_name);
-      if (sp.material_name === "Pumice" && spKey === cleanKey) return true;
-      if (
-        !sp.material_name &&
-        (sp.notes || "").startsWith("Pumice delivery payment") &&
-        (spKey === cleanKey || spKey.startsWith(cleanKey + " / "))
-      ) {
-        return true;
-      }
-      return false;
-    });
+    const recordedPayments = sortByDateOrder(
+      supplierPayments.filter((sp: SupplierPayment) => {
+        if (sp.purchase_id && purchaseIds.has(sp.purchase_id)) return true;
+        const spKey = normalizeEntityKey(sp.supplier_name);
+        if (sp.material_name === "Pumice" && spKey === cleanKey) return true;
+        if (
+          !sp.material_name &&
+          (sp.notes || "").startsWith("Pumice delivery payment") &&
+          (spKey === cleanKey || spKey.startsWith(cleanKey + " / "))
+        ) {
+          return true;
+        }
+        return false;
+      }),
+      (sp) => sp.date,
+      "desc",
+      (sp) => sp.created_at
+    );
 
     return {
       summary,
@@ -608,7 +643,7 @@ export function PumicePurchaseView() {
         owner_name: preset.owner_name || "",
         entries: [
           {
-            machine_id: preset.machine_id || defaultMachineId,
+            machine_id: preset.machine_id || "",
             supplier_driver_name: preset.supplier_driver_name || "",
             truck_plate_number: preset.truck_plate_number || "",
             material_place: preset.material_place || "",
@@ -616,7 +651,7 @@ export function PumicePurchaseView() {
             unit_price: preset.default_unit_price ?? (last?.unit_price ? Number(last.unit_price) : ""),
           },
         ],
-        payment_status: "Paid",
+        payment_status: "",
         paid_amount: "",
         payment_method: "Transfer",
         reference_no: "",
@@ -629,7 +664,7 @@ export function PumicePurchaseView() {
         owner_name: last.owner_name || "",
         entries: [
           {
-            machine_id: last.machine_id || defaultMachineId,
+            machine_id: "",
             supplier_driver_name: last.supplier_driver_name || "",
             truck_plate_number: last.truck_plate_number || "",
             material_place: last.material_place || "",
@@ -637,7 +672,7 @@ export function PumicePurchaseView() {
             unit_price: last.unit_price ? Number(last.unit_price) : "",
           },
         ],
-        payment_status: last.payment_status || "Paid",
+        payment_status: "",
         paid_amount: "",
         payment_method: "Transfer",
         reference_no: "",
@@ -650,7 +685,7 @@ export function PumicePurchaseView() {
         owner_name: "",
         entries: [
           {
-            machine_id: defaultMachineId,
+            machine_id: "",
             supplier_driver_name: "",
             truck_plate_number: "",
             material_place: "",
@@ -658,7 +693,7 @@ export function PumicePurchaseView() {
             unit_price: "",
           },
         ],
-        payment_status: "Paid",
+        payment_status: "",
         paid_amount: "",
         payment_method: "Transfer",
         reference_no: "",
@@ -679,7 +714,7 @@ export function PumicePurchaseView() {
       owner_name: p.owner_name || p.supplier_driver_name || "",
       entries: [
         {
-          machine_id: p.machine_id || defaultMachineId,
+          machine_id: "",
           supplier_driver_name: "",
           truck_plate_number: "",
           material_place: p.material_place || "",
@@ -687,7 +722,7 @@ export function PumicePurchaseView() {
           unit_price: Number(p.unit_price) || "",
         },
       ],
-      payment_status: "Paid",
+      payment_status: "",
       paid_amount: "",
       payment_method: "Transfer",
       reference_no: "",
@@ -734,7 +769,7 @@ export function PumicePurchaseView() {
       owner_name: "",
       entries: [
         {
-          machine_id: defaultMachineId,
+          machine_id: "",
           supplier_driver_name: "",
           truck_plate_number: "",
           material_place: "",
@@ -742,7 +777,7 @@ export function PumicePurchaseView() {
           unit_price: "",
         },
       ],
-      payment_status: "Paid",
+      payment_status: "",
       paid_amount: "",
       payment_method: "Transfer",
       reference_no: "",
@@ -758,7 +793,7 @@ export function PumicePurchaseView() {
     setFormData((prev) => {
       const updatedEntries = [...prev.entries];
       const first = updatedEntries[0] || {
-        machine_id: defaultMachineId,
+        machine_id: "",
         supplier_driver_name: "",
         truck_plate_number: "",
         material_place: "",
@@ -807,7 +842,7 @@ export function PumicePurchaseView() {
         : undefined;
 
       const nextRow: PumiceEntryRow = {
-        machine_id: anotherVendorPreset?.machine_id || lastEntry?.machine_id || defaultMachineId,
+        machine_id: anotherVendorPreset?.machine_id || "",
         supplier_driver_name: anotherVendorPreset?.supplier_driver_name || "",
         truck_plate_number: anotherVendorPreset?.truck_plate_number || "",
         material_place: anotherVendorPreset?.material_place || lastEntry?.material_place || "",
@@ -869,7 +904,7 @@ export function PumicePurchaseView() {
       truck_plate_number: "",
       material_place: "",
       default_unit_price: "" as unknown as number,
-      machine_id: defaultMachineId,
+      machine_id: "",
     });
     setVendorFormError(null);
     setVendorModalOpen(true);
@@ -889,7 +924,7 @@ export function PumicePurchaseView() {
       truck_plate_number: v.savedPreset?.truck_plate_number || v.plates[0] || "",
       material_place: v.savedPreset?.material_place || v.places[0] || "",
       default_unit_price: v.savedPreset?.default_unit_price ?? ("" as unknown as number),
-      machine_id: v.savedPreset?.machine_id || defaultMachineId,
+      machine_id: v.savedPreset?.machine_id || "",
     });
     setVendorFormError(null);
     setVendorModalOpen(true);
@@ -990,11 +1025,20 @@ export function PumicePurchaseView() {
       return;
     }
 
+    if (!formData.payment_status) {
+      setFormError("Please select a Payment Status.");
+      return;
+    }
+
     for (let i = 0; i < formData.entries.length; i++) {
       const entry = formData.entries[i];
       const qty = Number(entry.quantity_trucks) || 0;
       const unitPrice = Number(entry.unit_price) || 0;
       const prefix = formData.entries.length > 1 ? `Truck #${i + 1}: ` : "";
+      if (!entry.machine_id) {
+        setFormError(`${prefix}Please select a Machine.`);
+        return;
+      }
       if (qty <= 0) {
         setFormError(`${prefix}Please enter a valid Trip quantity greater than 0.`);
         return;
@@ -1014,6 +1058,7 @@ export function PumicePurchaseView() {
     }
 
     const cleanOwner = canonicalizeEntityName(formData.owner_name, existingOwners);
+    const resolvedPaymentStatus = formData.payment_status;
 
     if (editingPurchaseId) {
       const first = formData.entries[0];
@@ -1026,7 +1071,7 @@ export function PumicePurchaseView() {
 
       const ok = updatePumicePurchase(editingPurchaseId, {
         date: formData.date,
-        machine_id: first.machine_id || defaultMachineId,
+        machine_id: first.machine_id,
         owner_name: cleanOwner,
         supplier_driver_name: cleanDriver,
         truck_plate_number: cleanPlate,
@@ -1035,7 +1080,7 @@ export function PumicePurchaseView() {
         unit: "Trip",
         unit_price: unitPrice,
         total_price: total,
-        payment_status: formData.payment_status,
+        payment_status: resolvedPaymentStatus,
         paid_amount: livePaidAmount,
         payment_method: "Transfer",
         reference_no: formData.reference_no.trim() || undefined,
@@ -1049,7 +1094,7 @@ export function PumicePurchaseView() {
           truck_plate_number: cleanPlate,
           material_place: cleanPlace,
           default_unit_price: unitPrice,
-          machine_id: first.machine_id || defaultMachineId,
+          machine_id: first.machine_id,
         });
         closePumiceModal();
       }
@@ -1057,18 +1102,18 @@ export function PumicePurchaseView() {
     }
 
     // Create 1 or multiple purchases (e.g. 2 trucks brought at once for the same vendor)
-    let remainingPaid = formData.payment_status === "Partial" ? livePaidAmount : 0;
+    let remainingPaid = resolvedPaymentStatus === "Partial" ? livePaidAmount : 0;
     const batchPayloads = formData.entries.map((entry) => {
       const qty = Number(entry.quantity_trucks) || 1;
       const unitPrice = Number(entry.unit_price) || 0;
       const lineTotal = qty * unitPrice;
 
       let linePaid = 0;
-      let lineStatus: "Paid" | "Partial" | "Credit" = formData.payment_status;
-      if (formData.payment_status === "Paid") {
+      let lineStatus: "Paid" | "Partial" | "Credit" = resolvedPaymentStatus;
+      if (resolvedPaymentStatus === "Paid") {
         linePaid = lineTotal;
         lineStatus = "Paid";
-      } else if (formData.payment_status === "Credit") {
+      } else if (resolvedPaymentStatus === "Credit") {
         linePaid = 0;
         lineStatus = "Credit";
       } else {
@@ -1083,7 +1128,7 @@ export function PumicePurchaseView() {
 
       return {
         date: formData.date,
-        machine_id: entry.machine_id || defaultMachineId,
+        machine_id: entry.machine_id,
         owner_name: cleanOwner,
         supplier_driver_name: cleanDriver,
         truck_plate_number: cleanPlate,
@@ -1133,6 +1178,7 @@ export function PumicePurchaseView() {
   };
 
   const handleOpenPayPurchase = (p: PumicePurchase) => {
+    setLedgerVendorName(null);
     setPayingVendor(null);
     setPayingPurchase(p);
     setPayAmountInput("");
@@ -1141,6 +1187,7 @@ export function PumicePurchaseView() {
   };
 
   const handleOpenPayVendor = (v: PumiceVendorSummary) => {
+    setLedgerVendorName(null);
     setPayingPurchase(null);
     setPayingVendor(v);
     setPayAmountInput("");
@@ -1174,27 +1221,29 @@ export function PumicePurchaseView() {
 
   // Filtered list
   const filtered = useMemo(() => {
-    return pumicePurchases.filter((p: PumicePurchase) => {
-      if (vendorFilter !== "all" && normalizeEntityKey(getVendorName(p)) !== normalizeEntityKey(vendorFilter)) {
-        return false;
-      }
-      if (machineFilter !== "all") {
-        const pMachine = p.machine_id || defaultMachineId;
-        if (pMachine !== machineFilter) return false;
-      }
-      if (paymentFilter !== "all" && p.payment_status !== paymentFilter) return false;
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const matchOwner = (p.owner_name || "").toLowerCase().includes(q);
-        const matchDriver = (p.supplier_driver_name || "").toLowerCase().includes(q);
-        const matchPlate = (p.truck_plate_number || "").toLowerCase().includes(q);
-        const matchPlace = (p.material_place || "").toLowerCase().includes(q);
-        const matchNotes = (p.notes || "").toLowerCase().includes(q);
-        if (!matchOwner && !matchDriver && !matchPlate && !matchPlace && !matchNotes) return false;
-      }
-      return true;
-    });
-  }, [pumicePurchases, vendorFilter, machineFilter, paymentFilter, search, defaultMachineId]);
+    return pumicePurchases
+      .filter((p: PumicePurchase) => {
+        if (vendorFilter !== "all" && normalizeEntityKey(getVendorName(p)) !== normalizeEntityKey(vendorFilter)) {
+          return false;
+        }
+        if (machineFilter !== "all") {
+          const pMachine = p.machine_id || defaultMachineId;
+          if (pMachine !== machineFilter) return false;
+        }
+        if (paymentFilter !== "all" && p.payment_status !== paymentFilter) return false;
+        if (search.trim()) {
+          const q = search.toLowerCase();
+          const matchOwner = (p.owner_name || "").toLowerCase().includes(q);
+          const matchDriver = (p.supplier_driver_name || "").toLowerCase().includes(q);
+          const matchPlate = (p.truck_plate_number || "").toLowerCase().includes(q);
+          const matchPlace = (p.material_place || "").toLowerCase().includes(q);
+          const matchNotes = (p.notes || "").toLowerCase().includes(q);
+          if (!matchOwner && !matchDriver && !matchPlate && !matchPlace && !matchNotes) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at));
+  }, [pumicePurchases, vendorFilter, machineFilter, paymentFilter, search, defaultMachineId, dateSortOrder]);
 
   // Filtered vendor list
   const filteredVendors = useMemo(() => {
@@ -1209,15 +1258,85 @@ export function PumicePurchaseView() {
     );
   }, [vendorList, search]);
 
-  // Summary Metrics
+  // Summary Metrics (overall + separate per-machine totals)
   const summary = useMemo(() => {
     const totalCost = pumicePurchases.reduce((acc, p) => acc + (Number(p.total_price) || 0), 0);
     const totalPaid = pumicePurchases.reduce((acc, p) => acc + getPurchasePaymentInfo(p).paid, 0);
     const totalTrips = pumicePurchases.reduce((acc, p) => acc + (Number(p.quantity_trucks) || 0), 0);
     const totalOutstanding = Math.max(0, totalCost - totalPaid);
 
-    return { totalCost, totalPaid, totalTrips, totalOutstanding };
-  }, [pumicePurchases]);
+    const validIds = new Set(machines.map((m) => m.id));
+    const machineMap = new Map<
+      string,
+      { id: string; code: string; name: string; trips: number; cost: number; records: number }
+    >();
+    machines.forEach((m) => {
+      machineMap.set(m.id, {
+        id: m.id,
+        code: m.code,
+        name: m.name,
+        trips: 0,
+        cost: 0,
+        records: 0,
+      });
+    });
+
+    pumicePurchases.forEach((p) => {
+      const mId = p.machine_id && validIds.has(p.machine_id) ? p.machine_id : defaultMachineId;
+      const bucket = machineMap.get(mId);
+      const trips = Number(p.quantity_trucks) || 0;
+      const cost = Number(p.total_price) || 0;
+      if (bucket) {
+        bucket.trips += trips;
+        bucket.cost += cost;
+        bucket.records += 1;
+      } else {
+        machineMap.set(mId, {
+          id: mId,
+          code: getMachineCode(mId),
+          name: mId,
+          trips,
+          cost,
+          records: 1,
+        });
+      }
+    });
+
+    return {
+      totalCost,
+      totalPaid,
+      totalTrips,
+      totalOutstanding,
+      byMachine: Array.from(machineMap.values()),
+    };
+  }, [pumicePurchases, machines, defaultMachineId]);
+
+  const filteredSummary = useMemo(() => {
+    const validIds = new Set(machines.map((m) => m.id));
+    const machineMap = new Map<string, { id: string; code: string; name: string; trips: number; cost: number }>();
+    machines.forEach((m) => {
+      machineMap.set(m.id, { id: m.id, code: m.code, name: m.name, trips: 0, cost: 0 });
+    });
+    let totalTrips = 0;
+    let totalCost = 0;
+    filtered.forEach((p) => {
+      const trips = Number(p.quantity_trucks) || 0;
+      const cost = Number(p.total_price) || 0;
+      totalTrips += trips;
+      totalCost += cost;
+      const mId = p.machine_id && validIds.has(p.machine_id) ? p.machine_id : defaultMachineId;
+      const bucket = machineMap.get(mId);
+      if (bucket) {
+        bucket.trips += trips;
+        bucket.cost += cost;
+      }
+    });
+    return {
+      totalTrips,
+      totalCost,
+      byMachine: Array.from(machineMap.values()),
+    };
+  }, [filtered, machines, defaultMachineId]);
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -1296,6 +1415,77 @@ export function PumicePurchaseView() {
           </span>
         </div>
       </div>
+
+      {/* Total Trips Separated by Machine */}
+      {summary.byMachine.length > 0 && (
+        <div className="fiseha-card p-3.5 sm:p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">
+              Total Pumice Trips by Machine ({formatNumber(summary.totalTrips)} Total {summary.totalTrips === 1 ? "Trip" : "Trips"})
+            </span>
+            {machineFilter !== "all" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMachineFilter("all");
+                  setCurrentPage(1);
+                }}
+                className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+              >
+                Show All Machines
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {summary.byMachine.map((m) => {
+              const isSelected = activeTab === "deliveries" && machineFilter === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("deliveries");
+                    setMachineFilter((prev) => (prev === m.id ? "all" : m.id));
+                    setCurrentPage(1);
+                  }}
+                  className={`text-left p-3 rounded border transition cursor-pointer ${
+                    isSelected
+                      ? "bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-900"
+                      : "bg-slate-50/70 dark:bg-white/5 border-border/70 hover:border-slate-400"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`text-xs font-black tracking-wide ${
+                        isSelected ? "text-inherit" : "text-foreground"
+                      }`}
+                    >
+                      {m.code} <span className="font-semibold opacity-75">· {m.name}</span>
+                    </span>
+                    <span
+                      className={`text-sm font-black tabular-nums ${
+                        isSelected ? "text-inherit" : "text-foreground"
+                      }`}
+                    >
+                      {formatNumber(m.trips)} {m.trips === 1 ? "Trip" : "Trips"}
+                    </span>
+                  </div>
+                  <div
+                    className={`flex items-center justify-between text-[11px] mt-1 font-semibold tabular-nums ${
+                      isSelected ? "opacity-85" : "text-muted-foreground"
+                    }`}
+                  >
+                    <span>
+                      {m.records} {m.records === 1 ? "delivery" : "deliveries"}
+                    </span>
+                    <span>{formatCurrency(m.cost)}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* View Switcher: Deliveries List vs Vendor Ledger */}
       <div className="fiseha-card p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1582,7 +1772,22 @@ export function PumicePurchaseView() {
                   </select>
                 </div>
 
-                <div className="w-full sm:w-72">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Date:</span>
+                  <select
+                    value={dateSortOrder}
+                    onChange={(e) => {
+                      setDateSortOrder(e.target.value as DateSortOrder);
+                      setCurrentPage(1);
+                    }}
+                    className="fiseha-input h-9 text-xs w-full sm:w-36"
+                  >
+                    <option value="desc">Newest First</option>
+                    <option value="asc">Oldest First</option>
+                  </select>
+                </div>
+
+                <div className="w-full sm:w-64">
                   <input
                     type="text"
                     placeholder="Search owner, driver, place of material, plate..."
@@ -1596,6 +1801,26 @@ export function PumicePurchaseView() {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Filtered Trip Totals Strip (Overall + By Machine) */}
+          <div className="fiseha-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-black text-foreground tabular-nums">
+                Total Trips: {formatNumber(filteredSummary.totalTrips)}{" "}
+                {filteredSummary.totalTrips === 1 ? "Trip" : "Trips"}
+              </span>
+              <span className="text-muted-foreground">|</span>
+              {filteredSummary.byMachine.map((m) => (
+                <span key={m.id} className="font-bold text-foreground tabular-nums">
+                  {m.code}: {formatNumber(m.trips)} {m.trips === 1 ? "Trip" : "Trips"}
+                </span>
+              ))}
+            </div>
+            <span className="font-black text-foreground tabular-nums">
+              {formatCurrency(filteredSummary.totalCost)} ({filtered.length}{" "}
+              {filtered.length === 1 ? "record" : "records"})
+            </span>
           </div>
 
           {/* Pumice Purchases List */}
@@ -1672,7 +1897,25 @@ export function PumicePurchaseView() {
                             {Number(p.quantity_trucks) === 1 ? "Trip" : "Trips"}
                           </td>
                           <td className="px-3.5 py-3 text-right tabular-nums text-muted-foreground">
-                            {formatCurrency(p.unit_price)}
+                            <div>{formatCurrency(p.unit_price)}</div>
+                            {priceChangeMap[p.id] && (
+                              <span
+                                title={`Previous trip price from ${vName} (${formatDateWithDay(
+                                  priceChangeMap[p.id].previousDate
+                                )}): ${formatCurrency(priceChangeMap[p.id].previousRawPrice)} / Trip`}
+                                className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums border ${
+                                  priceChangeMap[p.id].direction === "up"
+                                    ? "bg-rose-50 text-rose-700 border-rose-200"
+                                    : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                }`}
+                              >
+                                {priceChangeMap[p.id].direction === "up" ? "↑" : "↓"}{" "}
+                                {priceChangeMap[p.id].direction === "up" ? "+" : "-"}
+                                {formatCurrency(priceChangeMap[p.id].absDelta)} (
+                                {priceChangeMap[p.id].pctChange > 0 ? "+" : ""}
+                                {priceChangeMap[p.id].pctChange}%)
+                              </span>
+                            )}
                           </td>
                           <td className="px-3.5 py-3 text-right tabular-nums font-black text-foreground">
                             {formatCurrency(p.total_price)}
@@ -2261,12 +2504,14 @@ export function PumicePurchaseView() {
                           <div>
                             <label className="fiseha-label">Machine *</label>
                             <select
+                              required
                               value={entry.machine_id}
                               onChange={(e) =>
                                 handleUpdatePurchaseEntry(idx, { machine_id: e.target.value })
                               }
                               className="fiseha-input font-bold"
                             >
+                              <option value="">-- Select Machine --</option>
                               {machines.map((m) => (
                                 <option key={m.id} value={m.id}>
                                   {m.code} - {m.name}
@@ -2359,7 +2604,7 @@ export function PumicePurchaseView() {
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           <div>
                             <label className="fiseha-label">Trips (Unit: Trip) *</label>
                             <input
@@ -2398,6 +2643,43 @@ export function PumicePurchaseView() {
                           </div>
                         </div>
 
+                        {(() => {
+                          const entryLiveComparison = getPumicePurchaseLivePriceComparison(
+                            {
+                              editingId: editingPurchaseId,
+                              owner_name: formData.owner_name,
+                              supplier_driver_name: entry.supplier_driver_name,
+                              unit_price: entry.unit_price,
+                              date: formData.date,
+                            },
+                            pumicePurchases
+                          );
+                          if (!entryLiveComparison) return null;
+                          return (
+                            <div
+                              className={`px-2.5 py-1.5 rounded border text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                                entryLiveComparison.direction === "up"
+                                  ? "bg-rose-50 border-rose-200 text-rose-800"
+                                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                              }`}
+                            >
+                              <span>
+                                {entryLiveComparison.direction === "up" ? "↑ Trip Price Increase:" : "↓ Trip Price Drop:"}{" "}
+                                <strong>
+                                  {entryLiveComparison.direction === "up" ? "+" : "-"}
+                                  {formatCurrency(entryLiveComparison.absDelta)}/Trip (
+                                  {entryLiveComparison.pctChange > 0 ? "+" : ""}
+                                  {entryLiveComparison.pctChange}%)
+                                </strong>
+                              </span>
+                              <span className="text-[10px] opacity-85">
+                                Last: {formatCurrency(entryLiveComparison.previousRawPrice)}/Trip (
+                                {formatDateWithDay(entryLiveComparison.previousDate)})
+                              </span>
+                            </div>
+                          );
+                        })()}
+
                         {lineTotal > 0 && (
                           <div className="text-right text-[10px] text-muted-foreground font-mono pt-1 border-t border-border/50">
                             Line Subtotal ({qtyNum} {qtyNum === 1 ? "Trip" : "Trips"}):{" "}
@@ -2424,10 +2706,17 @@ export function PumicePurchaseView() {
               <div>
                 <label className="fiseha-label">Payment Status *</label>
                 <select
+                  required
                   value={formData.payment_status}
-                  onChange={(e) => setFormData({ ...formData, payment_status: e.target.value as "Paid" | "Partial" | "Credit" })}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      payment_status: e.target.value as "Paid" | "Partial" | "Credit" | "",
+                    })
+                  }
                   className="fiseha-input font-bold"
                 >
+                  <option value="">-- Select Payment Status --</option>
                   <option value="Paid">Paid in Full (Bank Transfer)</option>
                   <option value="Partial">Partial Payment (Bank Transfer)</option>
                   <option value="Credit">Credit / Unpaid</option>
@@ -2566,6 +2855,7 @@ export function PumicePurchaseView() {
                     onChange={(e) => setVendorFormData({ ...vendorFormData, machine_id: e.target.value })}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Machine --</option>
                     {machines.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.code} - {m.name}

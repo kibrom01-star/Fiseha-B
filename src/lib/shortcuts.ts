@@ -200,6 +200,14 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     defaultCombo: combo("KeyL", "L"),
   },
   {
+    id: "nav.weekly_report",
+    category: "nav_more",
+    label: "Weekly Report",
+    description: "Weekly P&L, unit ratios & activity",
+    route: "/reports?period=weekly",
+    defaultCombo: combo("KeyW", "W"),
+  },
+  {
     id: "nav.reports",
     category: "nav_more",
     label: "Financial Reports",

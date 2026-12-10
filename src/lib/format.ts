@@ -198,42 +198,98 @@ export function getSundayToSaturdayWeek(targetDate?: Date | string): {
 }
 
 /**
+ * Extracts the uppercase 3-letter prefix from a buyer/customer name for sales & dispatch invoice numbers
+ * (e.g. "Sante Construction" -> "SAN", "Midroc" -> "MID"). Falls back to "INV" if empty.
+ */
+export function getCustomerInvoicePrefix(buyerName?: string | null): string {
+  const raw = String(buyerName || "").trim();
+  if (!raw) return "INV";
+  const latinOnly = raw.replace(/[^a-zA-Z0-9]/g, "");
+  if (latinOnly.length > 0) {
+    return latinOnly.slice(0, 3).toUpperCase();
+  }
+  const nonSpace = raw.replace(/\s+/g, "");
+  return nonSpace ? nonSpace.slice(0, 3).toUpperCase() : "INV";
+}
+
+/**
  * Generates the next sequential code formatted starting from 001.
- * e.g. ORD-001, INV-001, PUR-001, RCPT-001
+ * e.g. ORD-001, INV-001, SAN-001, PUR-001, RCPT-001
  */
 export function getNextSequentialCode(
   existingCodes: (string | undefined | null)[],
   prefix: string,
   minDigits: number = 3
 ): string {
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   let maxNum = 0;
   for (const code of existingCodes) {
     if (!code) continue;
-    // Check direct pattern like ORD-001 or ORD-1
-    const directRegex = new RegExp(`^${prefix}-(\\d+)$`, "i");
-    const mDirect = code.match(directRegex);
+    const trimmed = String(code).trim();
+    // Check direct pattern like ORD-001, SAN-001, SAN- 001, or ORD-1
+    const directRegex = new RegExp(`^${escapedPrefix}-\\s*(\\d+)$`, "i");
+    const mDirect = trimmed.match(directRegex);
     if (mDirect) {
       const n = parseInt(mDirect[1], 10);
       if (!isNaN(n) && n > maxNum) maxNum = n;
       continue;
     }
     // Check year prefix pattern like ORD-2026-001 or INV-2026-101
-    const yearRegex = new RegExp(`^${prefix}-\\d{4}-(\\d+)$`, "i");
-    const mYear = code.match(yearRegex);
+    const yearRegex = new RegExp(`^${escapedPrefix}-\\d{4}-(\\d+)$`, "i");
+    const mYear = trimmed.match(yearRegex);
     if (mYear) {
       const n = parseInt(mYear[1], 10);
       if (!isNaN(n) && n > maxNum) maxNum = n;
       continue;
     }
     // Fallback: search for numbers attached to prefix
-    if (code.toUpperCase().startsWith(prefix.toUpperCase())) {
-      const digits = code.replace(/\D/g, "");
+    if (trimmed.toUpperCase().startsWith(prefix.toUpperCase())) {
+      const digits = trimmed.replace(/\D/g, "");
       const n = parseInt(digits, 10);
       if (!isNaN(n) && n > maxNum && n < 100000) maxNum = n;
     }
   }
   const nextNum = maxNum + 1;
   return `${prefix}-${String(nextNum).padStart(minDigits, "0")}`;
+}
+
+/**
+ * Generates the next sequential sales/dispatch invoice number prefixed with the first 3 letters
+ * of the buyer/customer's name (e.g. SAN-001, SAN-002).
+ */
+export function getNextCustomerInvoiceNumber(
+  existingInvoiceNos: (string | undefined | null)[],
+  buyerName?: string | null,
+  minDigits: number = 3
+): string {
+  const prefix = getCustomerInvoicePrefix(buyerName);
+  return getNextSequentialCode(existingInvoiceNos, prefix, minDigits);
+}
+
+/**
+ * Expands a starting sequential invoice code (e.g. "SAN-001") into `count` consecutive codes
+ * (e.g. ["SAN-001", "SAN-002", "SAN-003"]). If baseInvoiceNo is empty/non-numeric, returns `count` empty strings.
+ */
+export function getSequentialInvoiceBatch(
+  baseInvoiceNo?: string | null,
+  count: number = 1
+): string[] {
+  const safeCount = Math.max(1, Math.min(20, Math.floor(count) || 1));
+  const raw = String(baseInvoiceNo || "").trim();
+  if (!raw) {
+    return Array.from({ length: safeCount }, () => "");
+  }
+  const match = raw.match(/^(.*?)(\d+)$/);
+  if (!match) {
+    return Array.from({ length: safeCount }, () => raw);
+  }
+  const [, prefixPart, digitsPart] = match;
+  const startNum = parseInt(digitsPart, 10);
+  const padWidth = digitsPart.length;
+  return Array.from({ length: safeCount }, (_, idx) => {
+    const nextNum = startNum + idx;
+    return `${prefixPart}${String(nextNum).padStart(padWidth, "0")}`;
+  });
 }
 
 /**

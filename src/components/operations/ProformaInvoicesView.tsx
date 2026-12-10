@@ -10,6 +10,7 @@ import {
   formatCurrency,
   formatNumber,
   formatDateWithDay,
+  isoDate,
   todayISO,
   getNextSequentialCode,
   normalizeEntityKey,
@@ -28,6 +29,8 @@ import {
   saveDraft,
   saveKvMirror,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
+import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
 
 const PROFORMA_STORAGE_KEY = "fiseha_proforma_invoices_v1";
 const VAT_RATE = 0.15;
@@ -49,10 +52,12 @@ function loadProformas(): ProformaInvoice[] {
 }
 
 function addDaysISO(dateISO: string, days: number): string {
-  const base = new Date(dateISO || todayISO());
+  const src = dateISO && /^\d{4}-\d{2}-\d{2}$/.test(dateISO) ? dateISO : todayISO();
+  const [y, m, d] = src.split("-").map(Number);
+  const base = new Date(y, m - 1, d);
   if (isNaN(base.getTime())) return todayISO();
   base.setDate(base.getDate() + Math.max(0, days));
-  return base.toISOString().split("T")[0];
+  return isoDate(base);
 }
 
 interface DraftRow {
@@ -92,15 +97,15 @@ export function ProformaInvoicesView() {
   const [validUntil, setValidUntil] = useState<string>(
     () => initialDraft?.data?.validUntil || addDaysISO(todayISO(), 15)
   );
-  const [customerId, setCustomerId] = useState<string>(() => initialDraft?.data?.customerId || "new");
+  const [customerId, setCustomerId] = useState<string>(() => initialDraft?.data?.customerId || "");
   const [customerName, setCustomerName] = useState<string>(() => initialDraft?.data?.customerName || "");
   const [customerPhone, setCustomerPhone] = useState<string>(() => initialDraft?.data?.customerPhone || "");
   const [customerTin, setCustomerTin] = useState<string>(() => initialDraft?.data?.customerTin || "");
   const [deliveryLocation, setDeliveryLocation] = useState<string>(
     () => initialDraft?.data?.deliveryLocation || ""
   );
-  const [transportTerms, setTransportTerms] = useState<"excluded" | "included">(
-    () => initialDraft?.data?.transportTerms || "excluded"
+  const [transportTerms, setTransportTerms] = useState<"excluded" | "included" | "">(
+    () => initialDraft?.data?.transportTerms || ""
   );
   const [paymentMethod, setPaymentMethod] = useState<string>(() => initialDraft?.data?.paymentMethod || "");
   const [accountNumber, setAccountNumber] = useState<string>(() => initialDraft?.data?.accountNumber || "");
@@ -110,7 +115,7 @@ export function ProformaInvoicesView() {
     Array.isArray(initialDraft?.data?.draftRows) ? initialDraft.data.draftRows : []
   );
 
-  // Sync SQLite-hydrated drafts/proformas if available right after initial mount
+  // Sync SQLite-hydrated or restored drafts/proformas if available
   useEffect(() => {
     const handleHydrated = () => {
       try {
@@ -125,12 +130,12 @@ export function ProformaInvoicesView() {
           setIssueDate(d.data.issueDate || todayISO());
           setValidityDays(d.data.validityDays ?? 15);
           setValidUntil(d.data.validUntil || addDaysISO(todayISO(), 15));
-          setCustomerId(d.data.customerId || "new");
+          setCustomerId(d.data.customerId || "");
           setCustomerName(d.data.customerName || "");
           setCustomerPhone(d.data.customerPhone || "");
           setCustomerTin(d.data.customerTin || "");
           setDeliveryLocation(d.data.deliveryLocation || "");
-          setTransportTerms(d.data.transportTerms || "excluded");
+          setTransportTerms(d.data.transportTerms || "");
           setPaymentMethod(d.data.paymentMethod || "");
           setAccountNumber(d.data.accountNumber || "");
           setPaymentTerms(d.data.paymentTerms || "");
@@ -141,8 +146,15 @@ export function ProformaInvoicesView() {
         }
       }
     };
+    const handleRestored = () => {
+      setProformas(loadProformas());
+    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    return () => window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    return () => {
+      window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    };
   }, [modalOpen]);
 
   // Auto-save form draft while modal is open
@@ -210,11 +222,10 @@ export function ProformaInvoicesView() {
   };
 
   const makeDefaultRow = (): DraftRow => {
-    const firstHcb = hcbTypes[0];
     return {
       id: "pi-" + Math.random().toString(36).substring(2, 9),
-      hcb_type_id: firstHcb?.id || "custom",
-      description: formatHcbOfferDescription(firstHcb),
+      hcb_type_id: "",
+      description: "",
       unit: "Pcs",
       quantity: 1,
       unit_price: "",
@@ -228,12 +239,12 @@ export function ProformaInvoicesView() {
     setIssueDate(today);
     setValidityDays(15);
     setValidUntil(addDaysISO(today, 15));
-    setCustomerId("new");
+    setCustomerId("");
     setCustomerName("");
     setCustomerPhone("");
     setCustomerTin("");
     setDeliveryLocation("");
-    setTransportTerms("excluded");
+    setTransportTerms("");
     setPaymentMethod("");
     setAccountNumber(company?.bank_account?.trim() || "");
     setPaymentTerms("");
@@ -310,7 +321,7 @@ export function ProformaInvoicesView() {
 
   const handleCustomerSelect = (selectedId: string) => {
     setCustomerId(selectedId);
-    if (selectedId === "new") {
+    if (!selectedId || selectedId === "new") {
       setCustomerName("");
       setCustomerPhone("");
       setCustomerTin("");
@@ -350,7 +361,12 @@ export function ProformaInvoicesView() {
           ? {
               ...r,
               hcb_type_id: hcbId,
-              description: found ? formatHcbOfferDescription(found) : r.description,
+              description:
+                hcbId === ""
+                  ? ""
+                  : found
+                  ? formatHcbOfferDescription(found)
+                  : r.description,
             }
           : r
       )
@@ -379,7 +395,7 @@ export function ProformaInvoicesView() {
       const totalInc = Number((rowSub + vatAmt).toFixed(2));
       return {
         id: r.id,
-        hcb_type_id: r.hcb_type_id === "custom" ? undefined : r.hcb_type_id,
+        hcb_type_id: r.hcb_type_id === "custom" || !r.hcb_type_id ? undefined : r.hcb_type_id,
         description: r.description.trim() || "",
         unit: r.unit.trim() || "Pcs",
         quantity: qty,
@@ -407,14 +423,22 @@ export function ProformaInvoicesView() {
       notifyError("Customer Name is required.");
       return;
     }
-    const filledRowIds = new Set(
-      draftRows
-        .filter((r) => r.quantity !== "" && Number(r.quantity) > 0 && r.unit_price !== "" && Number(r.unit_price) >= 0)
-        .map((r) => r.id)
+    const filledRows = draftRows.filter(
+      (r) => r.quantity !== "" && Number(r.quantity) > 0 && r.unit_price !== "" && Number(r.unit_price) >= 0
     );
+    if (filledRows.some((r) => !r.hcb_type_id)) {
+      notifyError("Please select an HCB Type (or Custom) for each item row.");
+      return;
+    }
+    const filledRowIds = new Set(filledRows.map((r) => r.id));
     const validItems = formSummary.computedItems.filter((item) => filledRowIds.has(item.id));
     if (validItems.length === 0) {
       notifyError("Enter both quantity and unit price for at least one item.");
+      return;
+    }
+
+    if (!transportTerms) {
+      notifyError("Please select Transport Pricing.");
       return;
     }
 
@@ -427,7 +451,7 @@ export function ProformaInvoicesView() {
       (s) => normalizeEntityKey(s.name) === normalizeEntityKey(cleanCustName)
     );
     const resolvedCustomerId =
-      customerId !== "new" ? customerId : matchedSuggestion?.customerId;
+      customerId && customerId !== "new" ? customerId : matchedSuggestion?.customerId;
     const resolvedCustomerName = matchedSuggestion?.name || cleanCustName;
 
     const isUpdatingExisting = Boolean(editingId && !asNew);
@@ -486,8 +510,12 @@ export function ProformaInvoicesView() {
     }
   };
 
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
+
   const filtered = useMemo(() => {
-    const sorted = [...proformas].sort((a, b) => b.date.localeCompare(a.date));
+    const sorted = [...proformas].sort((a, b) =>
+      compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at)
+    );
     if (!search.trim()) return sorted;
     const q = search.toLowerCase();
     return sorted.filter(
@@ -497,7 +525,7 @@ export function ProformaInvoicesView() {
         (p.customer_phone || "").toLowerCase().includes(q) ||
         p.date.includes(q)
     );
-  }, [proformas, search]);
+  }, [proformas, search, dateSortOrder]);
 
   const metrics = useMemo(() => {
     const totalOfferValue = proformas.reduce((s, p) => s + (p.grand_total_inc_vat || 0), 0);
@@ -558,15 +586,27 @@ export function ProformaInvoicesView() {
         </div>
       </div>
 
-      {/* Search */}
-      <div className="fiseha-card p-3.5">
-        <input
-          type="text"
-          placeholder="Search proforma #, customer name, phone, date..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="fiseha-input h-9 text-xs"
-        />
+      {/* Search & Date Order */}
+      <div className="fiseha-card p-3.5 flex flex-col sm:flex-row gap-3 items-center justify-between">
+        <div className="w-full sm:flex-1 min-w-0">
+          <input
+            type="text"
+            placeholder="Search proforma #, customer name, phone, date..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="fiseha-input h-9 text-xs w-full"
+          />
+        </div>
+        <div className="w-full sm:w-auto shrink-0">
+          <select
+            value={dateSortOrder}
+            onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+            className="fiseha-input h-9 text-xs w-full sm:w-40"
+          >
+            <option value="desc">Newest First</option>
+            <option value="asc">Oldest First</option>
+          </select>
+        </div>
       </div>
 
       {/* Proforma List */}
@@ -742,6 +782,7 @@ export function ProformaInvoicesView() {
                     onChange={(e) => handleCustomerSelect(e.target.value)}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Customer Profile --</option>
                     <option value="new">+ Walk-in / New Customer</option>
                     {customers.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -843,12 +884,14 @@ export function ProformaInvoicesView() {
                         const incVat = sub + vat;
                         return (
                           <tr key={row.id}>
-                            <td className="p-1.5 min-w-[100px]">
+                            <td className="p-1.5 min-w-[120px]">
                               <select
+                                required
                                 value={row.hcb_type_id}
                                 onChange={(e) => handleRowHcbChange(row.id, e.target.value)}
-                                className="fiseha-input h-8 text-xs font-bold"
+                                className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                               >
+                                <option value="">-- Select HCB Type --</option>
                                 {hcbTypes.map((t) => (
                                   <option key={t.id} value={t.id}>
                                     {t.code}
@@ -857,15 +900,15 @@ export function ProformaInvoicesView() {
                                 <option value="custom">Custom</option>
                               </select>
                             </td>
-                            <td className="p-1.5 min-w-[150px]">
+                            <td className="p-1.5 min-w-[180px]">
                               <input
                                 type="text"
                                 value={row.description}
                                 onChange={(e) => updateRowField(row.id, "description", e.target.value)}
-                                className="fiseha-input h-8 text-xs"
+                                className="fiseha-input h-10 sm:h-8 text-base sm:text-xs"
                               />
                             </td>
-                            <td className="p-1.5 w-24">
+                            <td className="p-1.5 min-w-[116px] w-28">
                               <input
                                 type="number"
                                 min="1"
@@ -878,10 +921,10 @@ export function ProformaInvoicesView() {
                                     e.target.value === "" ? "" : Number(e.target.value)
                                   )
                                 }
-                                className="fiseha-input h-8 text-xs text-right font-mono font-bold"
+                                className="fiseha-input h-10 sm:h-8 text-base sm:text-xs text-right font-mono font-bold"
                               />
                             </td>
-                            <td className="p-1.5 w-28">
+                            <td className="p-1.5 min-w-[132px] w-32">
                               <input
                                 type="number"
                                 min="0"
@@ -894,7 +937,7 @@ export function ProformaInvoicesView() {
                                     e.target.value === "" ? "" : Number(e.target.value)
                                   )
                                 }
-                                className="fiseha-input h-8 text-xs text-right font-mono font-bold"
+                                className="fiseha-input h-10 sm:h-8 text-base sm:text-xs text-right font-mono font-bold"
                               />
                             </td>
                             <td className="p-2 text-right tabular-nums text-slate-700 font-semibold whitespace-nowrap">
@@ -949,16 +992,20 @@ export function ProformaInvoicesView() {
                 <div>
                   <label className="fiseha-label">Transport Pricing *</label>
                   <select
+                    required
                     value={transportTerms}
-                    onChange={(e) => setTransportTerms(e.target.value as "excluded" | "included")}
+                    onChange={(e) => setTransportTerms(e.target.value as "excluded" | "included" | "")}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Transport Pricing --</option>
                     <option value="excluded">Price Excludes Transport</option>
                     <option value="included">Price Includes Transport</option>
                   </select>
-                  <p className="text-[10px] text-muted-foreground mt-1">
-                    Prints as: <span className="font-semibold text-foreground">{PROFORMA_TRANSPORT_TEXT[transportTerms]}</span>
-                  </p>
+                  {transportTerms && (
+                    <p className="text-[10px] text-muted-foreground mt-1">
+                      Prints as: <span className="font-semibold text-foreground">{PROFORMA_TRANSPORT_TEXT[transportTerms]}</span>
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="fiseha-label">Payment Method (Optional)</label>

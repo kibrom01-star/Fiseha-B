@@ -5,7 +5,6 @@ import { PWAInstallButton, OfflineIndicator } from "../common/PWAInstallButton";
 import { KeyboardShortcutsModal } from "../common/KeyboardShortcutsModal";
 import { FloatingCalculator } from "../common/FloatingCalculator";
 import { useData } from "../../context/DataContext";
-import { useLanguage } from "../../context/LanguageContext";
 import { cn, formatDateWithDay, todayISO } from "../../lib/format";
 import { getCompanyPrintDetails } from "../../lib/constants";
 import {
@@ -23,6 +22,13 @@ import {
   type DraftEnvelope,
 } from "../../lib/draftStorage";
 import { APP_VERSION_LABEL } from "../../lib/version";
+import {
+  FISEHA_BACKUP_STATUS_CHANGED_EVENT,
+  getBackupReminderStatus,
+  recordBackupCompleted,
+  snoozeBackupReminder,
+} from "../../lib/backupExtras";
+import { notifySuccess } from "../../lib/notify";
 
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Dashboard",
@@ -76,14 +82,54 @@ export function Layout({ children }: LayoutProps) {
     cementStatus,
     systemAlerts,
     orders,
+    productions,
+    sales,
+    materialPurchases,
+    pumicePurchases,
+    backupData,
   } = useData();
-  const { t } = useLanguage();
   const location = useLocation();
   const navigate = useNavigate();
 
   const [recoverableDrafts, setRecoverableDrafts] = useState<DraftEnvelope[]>(() =>
     getRecoverableModalDrafts()
   );
+
+  const hasFactoryData =
+    productions.length +
+      sales.length +
+      orders.length +
+      materialPurchases.length +
+      pumicePurchases.length >
+    0;
+
+  const [backupReminder, setBackupReminder] = useState(() =>
+    getBackupReminderStatus({ hasData: hasFactoryData })
+  );
+
+  useEffect(() => {
+    const refreshBackup = () => setBackupReminder(getBackupReminderStatus({ hasData: hasFactoryData }));
+    refreshBackup();
+    window.addEventListener(FISEHA_BACKUP_STATUS_CHANGED_EVENT, refreshBackup);
+    window.addEventListener("storage", refreshBackup);
+    return () => {
+      window.removeEventListener(FISEHA_BACKUP_STATUS_CHANGED_EVENT, refreshBackup);
+      window.removeEventListener("storage", refreshBackup);
+    };
+  }, [hasFactoryData]);
+
+  const handleQuickBackupDownload = () => {
+    const jsonStr = backupData();
+    const blob = new Blob([jsonStr], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Fiseha_Birhane_Backup_${todayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    recordBackupCompleted();
+    notifySuccess("Complete backup downloaded.");
+  };
 
   useEffect(() => {
     const refreshDrafts = () => setRecoverableDrafts(getRecoverableModalDrafts());
@@ -283,7 +329,7 @@ export function Layout({ children }: LayoutProps) {
     return true;
   });
 
-  const currentScreenTitle = t(ROUTE_TITLES[location.pathname] || companyDisplayName);
+  const currentScreenTitle = ROUTE_TITLES[location.pathname] || companyDisplayName;
   const pendingOrdersCount = orders ? orders.filter((o) => o.status === "pending_quote").length : 0;
 
   const navSections: NavSection[] = [
@@ -350,7 +396,7 @@ export function Layout({ children }: LayoutProps) {
         {navSections.map((section) => (
           <div key={section.group} className="space-y-0.5">
             <p className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              {t(section.group)}
+              {section.group}
             </p>
             <div className="space-y-0.5">
               {section.items.map((item) => {
@@ -370,7 +416,7 @@ export function Layout({ children }: LayoutProps) {
                   }
                 >
                   <span className="truncate text-xs font-semibold whitespace-nowrap">
-                    {t(item.label)}
+                    {item.label}
                   </span>
                   {item.badge !== undefined && (
                     <span
@@ -419,7 +465,7 @@ export function Layout({ children }: LayoutProps) {
   );
 
   return (
-    <div className="min-h-screen flex flex-col sm:flex-row text-foreground overflow-x-hidden w-full bg-slate-100">
+    <div className="min-h-screen flex flex-col sm:flex-row text-foreground overflow-x-hidden w-full bg-slate-100 print:block print:min-h-0 print:h-auto print:overflow-visible print:bg-white">
       {/* Hover-to-Open Hiding Desktop Sidebar (Wide-screen workspace by default) */}
       <aside
         onMouseEnter={() => setSidebarHovered(true)}
@@ -487,7 +533,7 @@ export function Layout({ children }: LayoutProps) {
       )}
 
       {/* Main Content Area */}
-      <main className="flex-1 sm:pl-3.5 print:pl-0 print:m-0 print:p-0 flex flex-col min-w-0 w-full overflow-x-hidden">
+      <main className="flex-1 sm:pl-3.5 print:pl-0 print:m-0 print:p-0 flex flex-col min-w-0 w-full overflow-x-hidden print:block print:flex-none print:overflow-visible">
         {/* Static Header */}
         <header className="relative z-20 w-full bg-white border-b border-slate-300 px-3 py-2 sm:px-5 flex items-center justify-between print:hidden">
           {/* Left: Mobile menu button, Desktop hover-menu trigger + Current Screen Name */}
@@ -710,6 +756,37 @@ export function Layout({ children }: LayoutProps) {
                   className="px-2 py-1 rounded border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 font-bold cursor-pointer"
                 >
                   Discard
+                </button>
+              </div>
+            </div>
+          )}
+
+          {backupReminder.shouldRemind && (
+            <div className="mb-4 rounded border border-sky-300 bg-sky-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-block px-1.5 py-0.5 rounded bg-sky-700 text-white font-black uppercase text-[10px]">
+                  Backup Reminder
+                </span>
+                <span className="font-semibold text-sky-950">
+                  {backupReminder.neverBackedUp
+                    ? "No backup has been downloaded yet. Export a JSON backup to protect your factory data."
+                    : `No backup has been downloaded in the last ${backupReminder.daysSinceBackup} days.`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleQuickBackupDownload}
+                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-black text-white font-bold cursor-pointer"
+                >
+                  Download Backup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => snoozeBackupReminder(24)}
+                  className="px-2 py-1 rounded border border-sky-300 bg-white hover:bg-sky-100 text-sky-900 font-bold cursor-pointer"
+                >
+                  Remind Later
                 </button>
               </div>
             </div>

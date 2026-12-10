@@ -16,6 +16,7 @@ import {
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function ExpensesView() {
   const { expenses, addExpense, deleteExpense } = useData();
@@ -25,16 +26,26 @@ export function ExpensesView() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
-  const [formData, setFormData] = useState(
+  const [formData, setFormData] = useState<{
+    date: string;
+    expense_type: ExpenseRecord["expense_type"] | "";
+    title: string;
+    price: number;
+    paid_to: string;
+    payment_method: "Cash" | "Transfer" | "";
+    receipt_no: string;
+    notes: string;
+  }>(
     () =>
       initialDraft?.data?.formData || {
         date: todayISO(),
-        expense_type: EXPENSE_TYPES[0] as ExpenseRecord["expense_type"],
+        expense_type: "",
         title: "",
         price: "" as unknown as number,
         paid_to: "",
-        payment_method: "Cash" as "Cash" | "Transfer",
+        payment_method: "",
         receipt_no: "",
         notes: "",
       }
@@ -76,11 +87,11 @@ export function ExpensesView() {
   const handleOpenAdd = () => {
     setFormData({
       date: todayISO(),
-      expense_type: EXPENSE_TYPES[0] as ExpenseRecord["expense_type"],
+      expense_type: "",
       title: "",
       price: "" as unknown as number,
       paid_to: "",
-      payment_method: "Cash",
+      payment_method: "",
       receipt_no: "",
       notes: "",
     });
@@ -92,6 +103,7 @@ export function ExpensesView() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.expense_type || !formData.payment_method) return;
     const canonicalPayee = canonicalizeEntityName(
       formData.paid_to,
       expenses.map((ex) => ex.paid_to)
@@ -112,20 +124,22 @@ export function ExpensesView() {
   };
 
   const filtered = useMemo(() => {
-    return expenses.filter((e) => {
-      if (categoryFilter !== "all" && e.expense_type !== categoryFilter) return false;
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const mCat = e.expense_type.toLowerCase().includes(q);
-        const mTitle = (e.title || "").toLowerCase().includes(q);
-        const mRec = e.paid_to.toLowerCase().includes(q);
-        const mNote = (e.notes || "").toLowerCase().includes(q);
-        const mDate = e.date.includes(q);
-        if (!mCat && !mTitle && !mRec && !mNote && !mDate) return false;
-      }
-      return true;
-    });
-  }, [expenses, categoryFilter, search]);
+    return expenses
+      .filter((e) => {
+        if (categoryFilter !== "all" && e.expense_type !== categoryFilter) return false;
+        if (search.trim()) {
+          const q = search.toLowerCase();
+          const mCat = e.expense_type.toLowerCase().includes(q);
+          const mTitle = (e.title || "").toLowerCase().includes(q);
+          const mRec = e.paid_to.toLowerCase().includes(q);
+          const mNote = (e.notes || "").toLowerCase().includes(q);
+          const mDate = e.date.includes(q);
+          if (!mCat && !mTitle && !mRec && !mNote && !mDate) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at));
+  }, [expenses, categoryFilter, search, dateSortOrder]);
 
   const totalExpenseAmount = filtered.reduce((acc, e) => acc + e.price, 0);
 
@@ -135,7 +149,7 @@ export function ExpensesView() {
 
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [search, categoryFilter]);
+  }, [search, categoryFilter, dateSortOrder]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paginatedExpenses = useMemo(() => {
@@ -167,7 +181,7 @@ export function ExpensesView() {
           />
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <span className="text-xs font-semibold text-muted-foreground">Category:</span>
           <select
             value={categoryFilter}
@@ -178,6 +192,15 @@ export function ExpensesView() {
             {EXPENSE_TYPES.map((cat) => (
               <option key={cat} value={cat}>{cat}</option>
             ))}
+          </select>
+
+          <select
+            value={dateSortOrder}
+            onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+            className="fiseha-input h-9 text-xs w-full sm:w-36"
+          >
+            <option value="desc">Newest First</option>
+            <option value="asc">Oldest First</option>
           </select>
         </div>
       </div>
@@ -329,12 +352,14 @@ export function ExpensesView() {
                   onChange={(d) => setFormData({ ...formData, date: d })}
                 />
                 <div>
-                  <label className="fiseha-label">Category</label>
+                  <label className="fiseha-label">Category *</label>
                   <select
+                    required
                     value={formData.expense_type}
                     onChange={(e) => setFormData({ ...formData, expense_type: e.target.value as any })}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select Category --</option>
                     {EXPENSE_TYPES.map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
@@ -386,12 +411,14 @@ export function ExpensesView() {
                   />
                 </div>
                 <div>
-                  <label className="fiseha-label">Payment Method</label>
+                  <label className="fiseha-label">Payment Method *</label>
                   <select
+                    required
                     value={formData.payment_method}
-                    onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Cash" | "Transfer" })}
+                    onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Cash" | "Transfer" | "" })}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select Payment Method --</option>
                     <option value="Cash">Cash</option>
                     <option value="Transfer">Bank Transfer</option>
                   </select>

@@ -5,7 +5,16 @@ import App from './App.tsx';
 import './index.css';
 
 if (typeof window !== 'undefined') {
-  registerSW({ immediate: true });
+  if (import.meta.env.DEV) {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+    }
+  } else {
+    registerSW({ immediate: true });
+  }
   if (navigator.storage && typeof navigator.storage.persist === 'function') {
     navigator.storage.persist().catch(() => {});
   }

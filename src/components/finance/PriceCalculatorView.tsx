@@ -21,6 +21,8 @@ import {
   saveDraft,
   saveKvMirror,
 } from "../../lib/draftStorage";
+import { sortByDateOrder } from "../../lib/dateSort";
+import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
 
 const WORKING_DAYS_PER_WEEK = 6;
 const WORKING_DAYS_PER_MONTH = 26;
@@ -177,7 +179,7 @@ export function PriceCalculatorView() {
   // 1. Selector & Quote Info
   const [quoteDate, setQuoteDate] = useState(initialDraft?.quoteDate || todayISO());
   const [selectedHcbId, setSelectedHcbId] = useState(
-    initialDraft?.selectedHcbId || hcbTypes[0]?.id || "hcb-20"
+    initialDraft?.selectedHcbId || ""
   );
   const [dailyProduction, setDailyProduction] = useState<number>(initialDraft?.dailyProduction ?? 0);
   const [cementUsageBags, setCementUsageBags] = useState<number>(initialDraft?.cementUsageBags ?? 0);
@@ -322,8 +324,20 @@ export function PriceCalculatorView() {
         // ignore
       }
     };
+    const handleRestored = () => {
+      try {
+        const saved = localStorage.getItem("fiseha_price_calculator_history");
+        setSavedCalculations(saved ? JSON.parse(saved) : []);
+      } catch {
+        // ignore
+      }
+    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    return () => window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    return () => {
+      window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    };
   }, []);
 
   // Auto-save draft immediately on any input change (survives unexpected PC shutdown)
@@ -406,7 +420,7 @@ export function PriceCalculatorView() {
   }, [printModalOpen]);
 
   // Calculations
-  const selectedHcb = hcbTypes.find((t) => t.id === selectedHcbId) || hcbTypes[0];
+  const selectedHcb = hcbTypes.find((t) => t.id === selectedHcbId) || null;
   const productionBlocks = Math.max(0, Number(dailyProduction) || 0);
 
   // Total Raw Materials Cost
@@ -880,7 +894,7 @@ export function PriceCalculatorView() {
 
   const handleResetCalculator = () => {
     setQuoteDate(todayISO());
-    setSelectedHcbId(hcbTypes[0]?.id || "hcb-20");
+    setSelectedHcbId("");
     setDailyProduction(0);
     setCementUsageBags(0);
     setRawMaterials(DEFAULT_RAW_MATERIALS);
@@ -1916,7 +1930,7 @@ export function PriceCalculatorView() {
             Product Selector &amp; Quote Info
           </h3>
 
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label className="fiseha-label">Quote Date</label>
               <EthiopianDateInput value={quoteDate} onChange={setQuoteDate} compact />
@@ -1926,8 +1940,9 @@ export function PriceCalculatorView() {
               <select
                 value={selectedHcbId}
                 onChange={(e) => setSelectedHcbId(e.target.value)}
-                className="fiseha-input font-bold"
+                className="fiseha-input h-10 sm:h-9 font-bold text-base sm:text-sm"
               >
+                <option value="">-- Select HCB Type --</option>
                 {hcbTypes.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.code} — {t.name} ({t.blocks_per_panel} blk/pnl)
@@ -1944,7 +1959,7 @@ export function PriceCalculatorView() {
                 value={dailyProduction || ""}
                 onChange={(e) => setDailyProduction(Number(e.target.value) || 0)}
                 placeholder="0"
-                className="fiseha-input font-bold font-mono text-base"
+                className="fiseha-input h-10 sm:h-9 font-bold font-mono text-base"
               />
             </div>
             <div className={cementUsageBags <= 0 ? "print:hidden" : ""}>
@@ -1956,7 +1971,7 @@ export function PriceCalculatorView() {
                 value={cementUsageBags || ""}
                 onChange={(e) => handleCementUsageChange(Number(e.target.value) || 0)}
                 placeholder="0"
-                className="fiseha-input font-bold font-mono text-base"
+                className="fiseha-input h-10 sm:h-9 font-bold font-mono text-base"
               />
             </div>
           </div>
@@ -2010,7 +2025,7 @@ export function PriceCalculatorView() {
                       value={rawMaterials.cement.qty || ""}
                       onChange={(e) => handleCementUsageChange(Number(e.target.value) || 0)}
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">bags (50kg)</td>
@@ -2027,7 +2042,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums text-blue-950">
@@ -2053,7 +2068,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">trips</td>
@@ -2070,7 +2085,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2094,7 +2109,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">trips</td>
@@ -2111,7 +2126,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2135,7 +2150,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">liters</td>
@@ -2152,7 +2167,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2176,7 +2191,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">—</td>
@@ -2193,7 +2208,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2217,7 +2232,7 @@ export function PriceCalculatorView() {
                             setCustomRawMaterials(updated);
                           }}
                           placeholder="Custom material name"
-                          className="fiseha-input h-8 text-xs font-bold w-full"
+                          className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold w-full min-w-[160px]"
                         />
                       </td>
                       <td className="p-2.5 text-right">
@@ -2232,7 +2247,7 @@ export function PriceCalculatorView() {
                             setCustomRawMaterials(updated);
                           }}
                           placeholder="0"
-                          className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                          className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                         />
                       </td>
                       <td className="p-2.5 text-center">
@@ -2245,7 +2260,7 @@ export function PriceCalculatorView() {
                             setCustomRawMaterials(updated);
                           }}
                           placeholder="unit"
-                          className="fiseha-input h-8 text-center text-xs w-20 mx-auto font-bold"
+                          className="fiseha-input h-10 sm:h-8 text-center text-base sm:text-xs w-24 min-w-[96px] mx-auto font-bold"
                         />
                       </td>
                       <td className="p-2.5 text-right">
@@ -2260,7 +2275,7 @@ export function PriceCalculatorView() {
                             setCustomRawMaterials(updated);
                           }}
                           placeholder="0.00"
-                          className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                          className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                         />
                       </td>
                       <td className="p-2.5 text-right font-black tabular-nums">
@@ -2343,7 +2358,7 @@ export function PriceCalculatorView() {
                       value={electricityPerBlock || ""}
                       onChange={(e) => setElectricityPerBlock(Number(e.target.value) || 0)}
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums text-amber-950">
@@ -2369,7 +2384,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">person</td>
@@ -2387,7 +2402,7 @@ export function PriceCalculatorView() {
                       }
                       placeholder="Weekly Br"
                       title="Weekly rate (automatically divided by 6 working days)"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2412,7 +2427,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">persons</td>
@@ -2429,7 +2444,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2455,7 +2470,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">person</td>
@@ -2473,7 +2488,7 @@ export function PriceCalculatorView() {
                       }
                       placeholder="Weekly Br"
                       title="Weekly rate (automatically divided by 6 working days)"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2498,7 +2513,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">day</td>
@@ -2515,7 +2530,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2538,7 +2553,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0"
-                      className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-center text-muted-foreground">day</td>
@@ -2555,7 +2570,7 @@ export function PriceCalculatorView() {
                         })
                       }
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-black tabular-nums">
@@ -2579,7 +2594,7 @@ export function PriceCalculatorView() {
                             setCustomProdCosts(updated);
                           }}
                           placeholder="Custom cost item"
-                          className="fiseha-input h-8 text-xs font-bold w-full"
+                          className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold w-full min-w-[160px]"
                         />
                       </td>
                       <td className="p-2.5 text-right">
@@ -2594,7 +2609,7 @@ export function PriceCalculatorView() {
                             setCustomProdCosts(updated);
                           }}
                           placeholder="0"
-                          className="fiseha-input h-8 w-24 text-right font-mono font-bold ml-auto"
+                          className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                         />
                       </td>
                       <td className="p-2.5 text-center">
@@ -2607,7 +2622,7 @@ export function PriceCalculatorView() {
                             setCustomProdCosts(updated);
                           }}
                           placeholder="unit"
-                          className="fiseha-input h-8 text-center text-xs w-20 mx-auto font-bold"
+                          className="fiseha-input h-10 sm:h-8 text-center text-base sm:text-xs w-24 min-w-[96px] mx-auto font-bold"
                         />
                       </td>
                       <td className="p-2.5 text-right">
@@ -2622,7 +2637,7 @@ export function PriceCalculatorView() {
                             setCustomProdCosts(updated);
                           }}
                           placeholder="0.00"
-                          className="fiseha-input h-8 w-28 text-right font-mono font-bold ml-auto"
+                          className="fiseha-input h-10 sm:h-8 w-32 min-w-[132px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                         />
                       </td>
                       <td className="p-2.5 text-right font-black tabular-nums">
@@ -2699,7 +2714,7 @@ export function PriceCalculatorView() {
                       value={overheads.staffGuard || ""}
                       onChange={(e) => setOverheads({ ...overheads, staffGuard: Number(e.target.value) || 0 })}
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-32 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-36 min-w-[140px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-bold tabular-nums">
@@ -2718,7 +2733,7 @@ export function PriceCalculatorView() {
                       value={overheads.rent || ""}
                       onChange={(e) => setOverheads({ ...overheads, rent: Number(e.target.value) || 0 })}
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-32 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-36 min-w-[140px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-bold tabular-nums">
@@ -2737,7 +2752,7 @@ export function PriceCalculatorView() {
                       value={overheads.other || ""}
                       onChange={(e) => setOverheads({ ...overheads, other: Number(e.target.value) || 0 })}
                       placeholder="0.00"
-                      className="fiseha-input h-8 w-32 text-right font-mono font-bold ml-auto"
+                      className="fiseha-input h-10 sm:h-8 w-36 min-w-[140px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                     />
                   </td>
                   <td className="p-2.5 text-right font-bold tabular-nums">
@@ -2760,7 +2775,7 @@ export function PriceCalculatorView() {
                             setCustomOverheads(updated);
                           }}
                           placeholder="Custom overhead name"
-                          className="fiseha-input h-8 text-xs font-bold w-full"
+                          className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold w-full min-w-[160px]"
                         />
                       </td>
                       <td className="p-2.5 text-right">
@@ -2775,7 +2790,7 @@ export function PriceCalculatorView() {
                             setCustomOverheads(updated);
                           }}
                           placeholder="0.00"
-                          className="fiseha-input h-8 w-32 text-right font-mono font-bold ml-auto"
+                          className="fiseha-input h-10 sm:h-8 w-36 min-w-[140px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                         />
                       </td>
                       <td className="p-2.5 text-right font-bold tabular-nums">
@@ -2863,7 +2878,7 @@ export function PriceCalculatorView() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3 print:hidden">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 print:hidden">
                 <div>
                   <label className="fiseha-label">Profit Margin (%)</label>
                   <input
@@ -2873,7 +2888,7 @@ export function PriceCalculatorView() {
                     value={profitMarginPct || ""}
                     onChange={(e) => setProfitMarginPct(Number(e.target.value) || 0)}
                     placeholder="0"
-                    className="fiseha-input font-bold"
+                    className="fiseha-input h-10 sm:h-9 font-bold text-base sm:text-sm"
                   />
                 </div>
                 <div>
@@ -2885,7 +2900,7 @@ export function PriceCalculatorView() {
                     value={taxRatePct || ""}
                     onChange={(e) => setTaxRatePct(Number(e.target.value) || 0)}
                     placeholder="0"
-                    className="fiseha-input font-bold"
+                    className="fiseha-input h-10 sm:h-9 font-bold text-base sm:text-sm"
                   />
                 </div>
               </div>
@@ -2999,7 +3014,7 @@ export function PriceCalculatorView() {
 
               {deliveryMode === "own" ? (
                 <div className="space-y-2.5 p-3 rounded border border-slate-300 bg-slate-50">
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div>
                       <label className="fiseha-label">Diesel (Br/L)</label>
                       <input
@@ -3009,7 +3024,7 @@ export function PriceCalculatorView() {
                         value={ownTruck.dieselPrice || ""}
                         onChange={(e) => setOwnTruck({ ...ownTruck, dieselPrice: Number(e.target.value) || 0 })}
                         placeholder="0.00"
-                        className="fiseha-input h-8 text-xs font-bold"
+                        className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                       />
                     </div>
                     <div>
@@ -3021,7 +3036,7 @@ export function PriceCalculatorView() {
                         value={ownTruck.kmPerLiter || ""}
                         onChange={(e) => setOwnTruck({ ...ownTruck, kmPerLiter: Number(e.target.value) || 0 })}
                         placeholder="0.0"
-                        className="fiseha-input h-8 text-xs font-bold"
+                        className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                       />
                     </div>
                     <div>
@@ -3033,18 +3048,18 @@ export function PriceCalculatorView() {
                         value={ownTruck.distanceKm || ""}
                         onChange={(e) => setOwnTruck({ ...ownTruck, distanceKm: Number(e.target.value) || 0 })}
                         placeholder="0"
-                        className="fiseha-input h-8 text-xs font-bold"
+                        className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                       />
                     </div>
                   </div>
-                  <div className="text-[11px] text-muted-foreground flex justify-between pt-1">
+                  <div className="text-[11px] text-muted-foreground flex flex-wrap justify-between gap-2 pt-1">
                     <span>Fuel Cost (Round Trip): <strong className="text-foreground">{formatCurrency(deliveryCostPerBlock * productionBlocks)}</strong></span>
                     <span>Transport / pc: <strong className="text-foreground">{formatCurrency(deliveryCostPerBlock)}</strong></span>
                   </div>
                 </div>
               ) : deliveryMode === "hired" ? (
                 <div className="space-y-2.5 p-3 rounded border border-slate-300 bg-slate-50">
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label className="fiseha-label">Cost / Trip (Br)</label>
                       <input
@@ -3054,7 +3069,7 @@ export function PriceCalculatorView() {
                         value={hiredTruck.costPerTrip || ""}
                         onChange={(e) => setHiredTruck({ ...hiredTruck, costPerTrip: Number(e.target.value) || 0 })}
                         placeholder="0.00"
-                        className="fiseha-input h-8 text-xs font-bold"
+                        className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                       />
                     </div>
                     <div>
@@ -3065,7 +3080,7 @@ export function PriceCalculatorView() {
                         value={hiredTruck.blocksPerTrip || ""}
                         onChange={(e) => setHiredTruck({ ...hiredTruck, blocksPerTrip: Number(e.target.value) || 0 })}
                         placeholder="0"
-                        className="fiseha-input h-8 text-xs font-bold"
+                        className="fiseha-input h-10 sm:h-8 text-base sm:text-xs font-bold"
                       />
                     </div>
                   </div>
@@ -3251,9 +3266,9 @@ export function PriceCalculatorView() {
                   Auto-pulled from Page 1 ({formatNumber(productionBlocks)} pcs/day · Base Cost {formatCurrency(costPerBlock)}/blk). Highest daily profit receives the 🏆 badge.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <label className="flex items-center gap-1 font-bold text-slate-700">
-                  Conservative %
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full sm:w-auto text-xs">
+                <label className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 font-bold text-slate-700">
+                  <span>Conservative %</span>
                   <input
                     type="number"
                     min="0"
@@ -3262,11 +3277,11 @@ export function PriceCalculatorView() {
                     onChange={(e) =>
                       setScenarioMargins({ ...scenarioMargins, conservative: Number(e.target.value) || 0 })
                     }
-                    className="fiseha-input h-7 w-16 text-right font-mono font-bold"
+                    className="fiseha-input h-10 sm:h-8 w-full sm:w-20 min-w-[84px] text-base sm:text-xs text-right font-mono font-bold"
                   />
                 </label>
-                <label className="flex items-center gap-1 font-bold text-slate-700">
-                  Moderate %
+                <label className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 font-bold text-slate-700">
+                  <span>Moderate %</span>
                   <input
                     type="number"
                     min="0"
@@ -3275,11 +3290,11 @@ export function PriceCalculatorView() {
                     onChange={(e) =>
                       setScenarioMargins({ ...scenarioMargins, moderate: Number(e.target.value) || 0 })
                     }
-                    className="fiseha-input h-7 w-16 text-right font-mono font-bold"
+                    className="fiseha-input h-10 sm:h-8 w-full sm:w-20 min-w-[84px] text-base sm:text-xs text-right font-mono font-bold"
                   />
                 </label>
-                <label className="flex items-center gap-1 font-bold text-slate-700">
-                  Aggressive %
+                <label className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 font-bold text-slate-700">
+                  <span>Aggressive %</span>
                   <input
                     type="number"
                     min="0"
@@ -3288,7 +3303,7 @@ export function PriceCalculatorView() {
                     onChange={(e) =>
                       setScenarioMargins({ ...scenarioMargins, aggressive: Number(e.target.value) || 0 })
                     }
-                    className="fiseha-input h-7 w-16 text-right font-mono font-bold"
+                    className="fiseha-input h-10 sm:h-8 w-full sm:w-20 min-w-[84px] text-base sm:text-xs text-right font-mono font-bold"
                   />
                 </label>
               </div>
@@ -3703,7 +3718,7 @@ export function PriceCalculatorView() {
                                   prev.map((item, i) => (i === idx ? { ...item, discountPct: val } : item))
                                 );
                               }}
-                              className="fiseha-input h-7 w-20 text-right font-mono font-bold ml-auto"
+                              className="fiseha-input h-10 sm:h-8 w-24 min-w-[100px] text-base sm:text-xs text-right font-mono font-bold ml-auto"
                             />
                           </td>
                           <td className="p-2 text-right font-mono font-black">
@@ -3729,7 +3744,7 @@ export function PriceCalculatorView() {
                   Set a monthly profit target ({WORKING_DAYS_PER_MONTH} working days) and compare production volume efficiency gains
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
                 <label className="text-xs font-bold text-foreground">Target Monthly Profit (Br):</label>
                 <input
                   type="number"
@@ -3738,7 +3753,7 @@ export function PriceCalculatorView() {
                   placeholder="e.g. 500000"
                   value={targetMonthlyProfit || ""}
                   onChange={(e) => setTargetMonthlyProfit(Number(e.target.value) || 0)}
-                  className="fiseha-input h-8 w-36 text-right font-mono font-bold"
+                  className="fiseha-input h-10 sm:h-8 w-full sm:w-44 text-base sm:text-xs text-right font-mono font-bold"
                 />
               </div>
             </div>
@@ -3860,7 +3875,7 @@ export function PriceCalculatorView() {
               </div>
             ) : (
               <div className="space-y-3 divide-y divide-slate-200">
-                {savedCalculations.map((item) => (
+                {sortByDateOrder(savedCalculations, (c) => c.date, "desc").map((item) => (
                   <div key={item.id} className="pt-3 first:pt-0 flex items-center justify-between gap-4">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">

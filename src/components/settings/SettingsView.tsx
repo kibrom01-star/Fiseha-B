@@ -11,6 +11,12 @@ import {
   useShortcutsConfig,
 } from "../../lib/shortcuts";
 import { APP_VERSION_LABEL } from "../../lib/version";
+import { todayISO, formatDateWithDay } from "../../lib/format";
+import {
+  FISEHA_BACKUP_STATUS_CHANGED_EVENT,
+  getBackupReminderStatus,
+  recordBackupCompleted,
+} from "../../lib/backupExtras";
 
 export function SettingsView() {
   const {
@@ -22,7 +28,25 @@ export function SettingsView() {
     addHcbType,
     updateHcbType,
     deleteHcbType,
+    productions,
+    sales,
+    orders,
+    materialPurchases,
+    pumicePurchases,
   } = useData();
+
+  const hasFactoryData =
+    productions.length + sales.length + orders.length + materialPurchases.length + pumicePurchases.length > 0;
+  const [backupStatus, setBackupStatus] = useState(() =>
+    getBackupReminderStatus({ hasData: hasFactoryData })
+  );
+
+  useEffect(() => {
+    const refresh = () => setBackupStatus(getBackupReminderStatus({ hasData: hasFactoryData }));
+    refresh();
+    window.addEventListener(FISEHA_BACKUP_STATUS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(FISEHA_BACKUP_STATUS_CHANGED_EVENT, refresh);
+  }, [hasFactoryData]);
 
   const isDesktop = desktopBridge.isDesktop();
   const [desktopDbInfo, setDesktopDbInfo] = useState<{
@@ -92,12 +116,14 @@ export function SettingsView() {
   const [editHcbCode, setEditHcbCode] = useState("");
   const [editHcbName, setEditHcbName] = useState("");
   const [editHcbBlocksPerPanel, setEditHcbBlocksPerPanel] = useState("4");
+  const [editHcbPanelsPerBag, setEditHcbPanelsPerBag] = useState("15");
   const [editHcbDefaultPrice, setEditHcbDefaultPrice] = useState("30");
   const [editHcbDesc, setEditHcbDesc] = useState("");
   const [isAddingHcbType, setIsAddingHcbType] = useState(false);
   const [newHcbCode, setNewHcbCode] = useState("");
   const [newHcbName, setNewHcbName] = useState("");
   const [newHcbBlocksPerPanel, setNewHcbBlocksPerPanel] = useState("4");
+  const [newHcbPanelsPerBag, setNewHcbPanelsPerBag] = useState("15");
   const [newHcbDefaultPrice, setNewHcbDefaultPrice] = useState("30");
   const [newHcbDesc, setNewHcbDesc] = useState("");
 
@@ -106,6 +132,7 @@ export function SettingsView() {
     setEditHcbCode(t.code);
     setEditHcbName(t.name);
     setEditHcbBlocksPerPanel(String(t.blocks_per_panel || 4));
+    setEditHcbPanelsPerBag(String(t.panels_per_cement_bag ?? 15));
     setEditHcbDefaultPrice(String(t.default_price || 30));
     setEditHcbDesc(normalizeLegacyHcbDescription(t.code, t.description));
   };
@@ -117,6 +144,7 @@ export function SettingsView() {
       code: editHcbCode.trim().toUpperCase(),
       name: editHcbName.trim(),
       blocks_per_panel: Math.max(1, Number(editHcbBlocksPerPanel) || 1),
+      panels_per_cement_bag: Math.max(1, Number(editHcbPanelsPerBag) || 1),
       default_price: Math.max(0, Number(editHcbDefaultPrice) || 0),
       description: editHcbDesc.trim() || undefined,
     });
@@ -131,12 +159,14 @@ export function SettingsView() {
       code: newHcbCode.trim().toUpperCase(),
       name: newHcbName.trim(),
       blocks_per_panel: Math.max(1, Number(newHcbBlocksPerPanel) || 1),
+      panels_per_cement_bag: Math.max(1, Number(newHcbPanelsPerBag) || 1),
       default_price: Math.max(0, Number(newHcbDefaultPrice) || 0),
       description: newHcbDesc.trim() || undefined,
     });
     setNewHcbCode("");
     setNewHcbName("");
     setNewHcbBlocksPerPanel("4");
+    setNewHcbPanelsPerBag("15");
     setNewHcbDefaultPrice("30");
     setNewHcbDesc("");
     setIsAddingHcbType(false);
@@ -167,10 +197,11 @@ export function SettingsView() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `Fiseha_Birhane_Backup_${new Date().toISOString().split("T")[0]}.json`;
+    a.download = `Fiseha_Birhane_Backup_${todayISO()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    notify.success("Database exported to JSON backup file");
+    recordBackupCompleted();
+    notify.success("Complete database exported to JSON backup file");
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -193,7 +224,7 @@ export function SettingsView() {
 
   const handleDesktopBackup = async () => {
     const saveChoice = await desktopBridge.selectBackupSavePath(
-      `fiseha_sqlite_backup_${new Date().toISOString().split("T")[0]}.db`
+      `fiseha_sqlite_backup_${todayISO()}.db`
     );
     if (!saveChoice.success || !saveChoice.path) {
       if (saveChoice.error && !saveChoice.error.toLowerCase().includes("cancelled")) {
@@ -203,6 +234,7 @@ export function SettingsView() {
     }
     const res = await desktopBridge.backupDatabase(saveChoice.path);
     if (res.success) {
+      recordBackupCompleted();
       notify.success(`SQLite database backed up to ${res.path || saveChoice.path}`);
     } else {
       notify.error(res.error || "Failed to backup SQLite database");
@@ -591,9 +623,12 @@ export function SettingsView() {
                   Default: {t.default_price || 30} Br
                 </p>
               </div>
-              <div className="text-right">
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-slate-300 bg-slate-100 text-slate-800">
+              <div className="text-right flex flex-col items-end gap-1">
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-slate-300 bg-slate-100 text-slate-800 whitespace-nowrap">
                   {t.blocks_per_panel} blk / pnl
+                </span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-slate-300 bg-slate-50 text-slate-700 whitespace-nowrap">
+                  {t.panels_per_cement_bag ?? 15} pnl / bag
                 </span>
               </div>
             </div>
@@ -603,12 +638,25 @@ export function SettingsView() {
 
       {/* Backup & Restore */}
       <div className="fiseha-card p-5 space-y-4">
-        <div className="border-b border-slate-300 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-3">
           <h3 className="text-base font-bold text-foreground">Data Protection &amp; Database Backup</h3>
+          <span
+            className={`inline-flex items-center px-2.5 py-0.5 rounded text-[11px] font-bold border ${
+              backupStatus.neverBackedUp || (backupStatus.daysSinceBackup !== null && backupStatus.daysSinceBackup >= 7)
+                ? "bg-amber-50 border-amber-300 text-amber-800"
+                : "bg-emerald-50 border-emerald-300 text-emerald-800"
+            }`}
+          >
+            {backupStatus.neverBackedUp
+              ? "No backup recorded yet"
+              : backupStatus.daysSinceBackup === 0
+              ? `Last backup: Today (${formatDateWithDay(todayISO())})`
+              : `Last backup: ${backupStatus.daysSinceBackup} ${backupStatus.daysSinceBackup === 1 ? "day" : "days"} ago`}
+          </span>
         </div>
 
         <p className="text-xs text-muted-foreground">
-          All manufacturing records, sales ledgers, customer balances, and stock states are stored locally offline. Download regular snapshot archives to safeguard operations.
+          All manufacturing records, sales ledgers, customer balances, Proforma Invoices, Official Letters, Saved Pumice Vendors, Price Calculator quotes, and stock states are stored locally offline. Download regular snapshot archives to safeguard operations.
         </p>
 
         {isDesktop && desktopDbInfo && (
@@ -790,6 +838,21 @@ export function SettingsView() {
 
                 <div>
                   <label className="block text-xs font-bold text-foreground mb-1">
+                    Panels Per Bag (Cement) <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    value={editHcbPanelsPerBag}
+                    onChange={(e) => setEditHcbPanelsPerBag(e.target.value)}
+                    className="fiseha-input h-9 text-xs font-bold"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-foreground mb-1">
                     Default Price (Br / pc) <span className="text-red-500">*</span>
                   </label>
                   <input
@@ -916,6 +979,22 @@ export function SettingsView() {
                 </div>
 
                 <div>
+                  <label className="block text-xs font-bold text-foreground mb-1">
+                    Panels Per Bag (Cement) <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    placeholder="e.g. 15"
+                    value={newHcbPanelsPerBag}
+                    onChange={(e) => setNewHcbPanelsPerBag(e.target.value)}
+                    className="fiseha-input h-9 text-xs font-bold"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-foreground mb-1">
                     Default Price (Br / pc) <span className="text-red-500">*</span>
                   </label>

@@ -18,6 +18,7 @@ import {
   copyReceiptText,
   normalizeEntityKey,
   normalizeEntityName,
+  getNextCustomerInvoiceNumber,
 } from "../../lib/format";
 import { getCompanyPrintDetails } from "../../lib/constants";
 import { useShortcutNew } from "../../lib/shortcuts";
@@ -28,6 +29,13 @@ import {
   saveDraft,
 } from "../../lib/draftStorage";
 import { summarizeBlockTypesSold } from "../../lib/ledgerSummary";
+import { getNextReceiptCode, sortPaymentsAsc } from "../../lib/receiptOrder";
+import { sortByDateOrder } from "../../lib/dateSort";
+import {
+  DeliveryInvoiceModal,
+  createBlankDirectSaleTemplate,
+  type DeliveryInvoiceData,
+} from "./DeliveryInvoiceModal";
 
 type CustomerFilterTab = "all" | "debtors" | "active_orders";
 type CustomerSortBy = "balance_desc" | "orders_desc" | "purchases_desc" | "name_asc";
@@ -80,18 +88,21 @@ export function CustomersView() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [ledgerCust, setLedgerCust] = useState<Customer | null>(null);
   const [ledgerTab, setLedgerTab] = useState<LedgerModalTab>("unpaid");
+  const [blankInvoice, setBlankInvoice] = useState<DeliveryInvoiceData | null>(null);
 
   // Manage print isolation so the rest of the web app is completely hidden during customer statement print
   useEffect(() => {
     if (ledgerCust) {
       document.body.classList.add("modal-print-active");
-    } else {
+    } else if (!blankInvoice) {
       document.body.classList.remove("modal-print-active");
     }
     return () => {
-      document.body.classList.remove("modal-print-active");
+      if (!blankInvoice) {
+        document.body.classList.remove("modal-print-active");
+      }
     };
-  }, [ledgerCust]);
+  }, [ledgerCust, blankInvoice]);
   const [paymentCust, setPaymentCust] = useState<Customer | null>(null);
   const [paymentSaleTarget, setPaymentSaleTarget] = useState<SaleRecord | null>(null);
 
@@ -147,9 +158,12 @@ export function CustomersView() {
   };
 
   const [payAmount, setPayAmount] = useState<number | "">("");
-  const [payMethod, setPayMethod] = useState<"Cash" | "Transfer">("Cash");
+  const [payMethod, setPayMethod] = useState<"Cash" | "Transfer" | "">("");
   const [payDate, setPayDate] = useState<string>(todayISO());
+  const [payRecNo, setPayRecNo] = useState<string>("");
   const [payNote, setPayNote] = useState<string>("");
+
+  const allSaleInvoiceNos = useMemo(() => sales.map((s) => s.invoice_no), [sales]);
 
   // Compute rich customer ledger metrics (optimized with O(N) Maps for smooth performance on lower-spec computers)
   const enrichedCustomers = useMemo(() => {
@@ -216,32 +230,34 @@ export function CustomersView() {
       } else {
         custSales = byIdSales.length > 0 ? byIdSales : byNameSales;
       }
+      custSales = sortByDateOrder(custSales, (s) => s.date, "desc", (s) => s.created_at);
 
       const custSaleIds = new Set(custSales.map((s) => s.id));
-      const custPayments = payments.filter((p) => custSaleIds.has(p.sale_id));
+      const custPayments = sortPaymentsAsc(payments.filter((p) => custSaleIds.has(p.sale_id)));
 
       // Customer orders matching ID, phone, or name
       const byIdOrders = ordersByCustId.get(c.id) || [];
       const byPhoneOrders = c.phone ? ordersByCustPhone.get(c.phone) || [] : [];
       const byNameOrders = nameKey ? ordersByCustName.get(nameKey) || [] : [];
       const seenOrd = new Set<string>();
-      const custOrders: typeof orders = [];
+      const rawCustOrders: typeof orders = [];
       for (let i = 0; i < byIdOrders.length; i++) {
         seenOrd.add(byIdOrders[i].id);
-        custOrders.push(byIdOrders[i]);
+        rawCustOrders.push(byIdOrders[i]);
       }
       for (let i = 0; i < byPhoneOrders.length; i++) {
         if (!seenOrd.has(byPhoneOrders[i].id)) {
           seenOrd.add(byPhoneOrders[i].id);
-          custOrders.push(byPhoneOrders[i]);
+          rawCustOrders.push(byPhoneOrders[i]);
         }
       }
       for (let i = 0; i < byNameOrders.length; i++) {
         if (!seenOrd.has(byNameOrders[i].id)) {
           seenOrd.add(byNameOrders[i].id);
-          custOrders.push(byNameOrders[i]);
+          rawCustOrders.push(byNameOrders[i]);
         }
       }
+      const custOrders = sortByDateOrder(rawCustOrders, (o) => o.created_at, "desc");
 
       const activeOrders = custOrders.filter((o) => {
         const rem = Math.max(0, o.quantity - (o.dispatched_quantity || 0));
@@ -259,15 +275,14 @@ export function CustomersView() {
       );
 
       const totalBlocksPurchased = custSales.reduce((sum, s) => sum + (Number(s.quantity) || 0), 0);
-      const blocksSoldSummary = summarizeBlockTypesSold(custSales, hcbTypes);
 
-      // Calculate oldest unpaid invoice age in days
+      // Unpaid invoices and unpaid HCB type totals + aging
       let oldestUnpaidDays = 0;
-      let unpaidInvoicesCount = 0;
+      const unpaidSales: SaleRecord[] = [];
       custSales.forEach((s) => {
         const sum = getSalePaymentSummary(s.id);
-        if (sum.balance > 0) {
-          unpaidInvoicesCount += 1;
+        if (sum.balance > 0.01) {
+          unpaidSales.push(s);
           const saleMs = new Date(s.date).getTime();
           if (!isNaN(saleMs)) {
             const diffDays = Math.max(0, Math.floor((todayMs - saleMs) / (1000 * 60 * 60 * 24)));
@@ -275,11 +290,15 @@ export function CustomersView() {
           }
         }
       });
+      const unpaidInvoicesCount = unpaidSales.length;
+      const unpaidBlocksSummary = summarizeBlockTypesSold(unpaidSales, hcbTypes);
+      const nextInvoiceNo = getNextCustomerInvoiceNumber(allSaleInvoiceNos, c.name, 3);
 
       return {
         customer: c,
         stats,
         custSales,
+        unpaidSales,
         custPayments,
         custOrders,
         activeOrders,
@@ -287,20 +306,21 @@ export function CustomersView() {
         totalDispatchedBlocks,
         remainingOrderBlocks,
         totalBlocksPurchased,
-        blocksSoldSummary,
+        unpaidBlocksSummary,
         oldestUnpaidDays,
         unpaidInvoicesCount,
+        nextInvoiceNo,
       };
     });
-  }, [customers, getCustomerStats, sales, payments, orders, hcbTypes, getSalePaymentSummary]);
+  }, [customers, getCustomerStats, sales, payments, orders, hcbTypes, getSalePaymentSummary, allSaleInvoiceNos]);
 
   // Global Ledger KPIs
   const globalLedgerSummary = useMemo(() => {
     const totalOutstanding = enrichedCustomers.reduce((acc, item) => acc + item.stats.balance, 0);
     const debtorsCount = enrichedCustomers.filter((item) => item.stats.balance > 0).length;
     const activeOrderCustomersCount = enrichedCustomers.filter((item) => item.remainingOrderBlocks > 0).length;
-    const blocksSoldSummary = summarizeBlockTypesSold(
-      enrichedCustomers.flatMap((item) => item.custSales),
+    const unpaidBlocksSummary = summarizeBlockTypesSold(
+      enrichedCustomers.flatMap((item) => item.unpaidSales),
       hcbTypes
     );
 
@@ -308,7 +328,7 @@ export function CustomersView() {
       totalOutstanding,
       debtorsCount,
       activeOrderCustomersCount,
-      blocksSoldSummary,
+      unpaidBlocksSummary,
     };
   }, [enrichedCustomers, hcbTypes]);
 
@@ -426,20 +446,18 @@ export function CustomersView() {
       };
     });
 
-    const unpaidSales = found.custSales.filter((s) => getSalePaymentSummary(s.id).balance > 0);
-
     return {
       ...found,
       statementEntries,
-      unpaidSales,
+      unpaidSales: found.unpaidSales,
     };
-  }, [ledgerCust, enrichedCustomers, hcbTypes, getSalePaymentSummary]);
+  }, [ledgerCust, enrichedCustomers, hcbTypes]);
 
   const buildCustomerStatementText = (item: (typeof enrichedCustomers)[number]) => {
     const blockTypeLines =
-      item.blocksSoldSummary.byType.length > 0
-        ? item.blocksSoldSummary.byType.map((bt) => `  - ${bt.code}: ${formatNumber(bt.quantity)} pcs`)
-        : [`  - No blocks sold yet (0 pcs)`];
+      item.unpaidBlocksSummary.byType.length > 0
+        ? item.unpaidBlocksSummary.byType.map((bt) => `  - ${bt.code}: ${formatNumber(bt.quantity)} pcs`)
+        : [`  - No unpaid blocks (0 pcs)`];
     const lines = [
       `${companyName.toUpperCase()} — Customer Account Statement`,
       `Tel: ${companyPhone} · ${companyAddress}`,
@@ -447,7 +465,7 @@ export function CustomersView() {
       `Customer: ${item.customer.name} (${item.customer.phone})`,
       `Date: ${formatGregorianDate(todayISO())} (EC: ${formatDate(todayISO())})`,
       `----------------------------------------`,
-      `Block Types Sold (Total: ${formatNumber(item.blocksSoldSummary.totalBlocks)} pcs):`,
+      `Unpaid HCB Types (Total: ${formatNumber(item.unpaidBlocksSummary.totalBlocks)} pcs):`,
       ...blockTypeLines,
       `Total Balance Due: ${formatCurrency(item.stats.balance)}`,
       `Tel: ${companyPhone}`,
@@ -543,6 +561,7 @@ export function CustomersView() {
   };
 
   const handleOpenReceivePayment = (c: Customer, specificSale?: SaleRecord) => {
+    setLedgerCust(null);
     setPaymentCust(c);
     setPaymentSaleTarget(specificSale || null);
     if (specificSale) {
@@ -555,7 +574,8 @@ export function CustomersView() {
       setPayNote("");
     }
     setPayDate(todayISO());
-    setPayMethod("Cash");
+    setPayMethod("");
+    setPayRecNo(getNextReceiptCode(payments));
   };
 
   return (
@@ -564,11 +584,18 @@ export function CustomersView() {
         title="Customer Ledger & Receivables"
         subtitle=""
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" onClick={handleExportCSV} className="hidden sm:inline-flex">
               Export Ledger CSV
             </Button>
-            <Button onClick={handleOpenAdd}>
+            <Button
+              variant="outline"
+              onClick={() => setBlankInvoice(createBlankDirectSaleTemplate())}
+              className="whitespace-nowrap shrink-0"
+            >
+              Blank Print (New Customer)
+            </Button>
+            <Button onClick={handleOpenAdd} className="whitespace-nowrap shrink-0">
               New Customer
             </Button>
           </div>
@@ -580,19 +607,19 @@ export function CustomersView() {
         <div className="fiseha-card p-3.5 sm:p-4 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground">
-              Block Types Sold (Sum by Number)
+              Unpaid HCB Types (Sum by Number)
             </p>
             <span className="text-xs font-black text-foreground tabular-nums">
-              Total: {formatNumber(globalLedgerSummary.blocksSoldSummary.totalBlocks)} pcs
+              Total Unpaid: {formatNumber(globalLedgerSummary.unpaidBlocksSummary.totalBlocks)} pcs
             </span>
           </div>
-          {globalLedgerSummary.blocksSoldSummary.byType.length === 0 ? (
+          {globalLedgerSummary.unpaidBlocksSummary.byType.length === 0 ? (
             <p className="text-sm font-bold text-muted-foreground mt-2">
-              0 blocks sold yet
+              0 unpaid blocks
             </p>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-2">
-              {globalLedgerSummary.blocksSoldSummary.byType.map((bt) => (
+              {globalLedgerSummary.unpaidBlocksSummary.byType.map((bt) => (
                 <div
                   key={bt.hcbTypeId}
                   className="px-3 py-2 rounded bg-slate-50 dark:bg-white/5 border border-border/60"
@@ -751,7 +778,9 @@ export function CustomersView() {
                       <td className="px-3.5 py-3">
                         <div className="font-bold text-foreground flex items-center gap-1.5">
                           <span>{c.name}</span>
-                          
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border border-border bg-slate-50 dark:bg-white/5 text-muted-foreground">
+                            {item.nextInvoiceNo}
+                          </span>
                         </div>
                         <div className="text-[11px] text-muted-foreground flex items-center gap-2 mt-0.5">
                           <span>{c.phone || "No phone"}</span>
@@ -796,6 +825,14 @@ export function CustomersView() {
                       </td>
                       <td className="px-3.5 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setBlankInvoice(createBlankDirectSaleTemplate(c, item.nextInvoiceNo))}
+                            title={`Print blank direct sale invoice #${item.nextInvoiceNo} for ${c.name}`}
+                            className="px-2.5 py-1.5 rounded border border-border bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-foreground text-xs font-bold font-mono transition cursor-pointer whitespace-nowrap"
+                          >
+                            Blank ({item.nextInvoiceNo})
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -859,6 +896,9 @@ export function CustomersView() {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-black text-foreground">{c.name}</h3>
+                        <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded border border-border bg-slate-50 dark:bg-white/5 text-foreground">
+                          Inv #{item.nextInvoiceNo}
+                        </span>
                         {stats.balance > 0 ? (
                           <Badge tone="danger">
                             Due: {formatCurrency(stats.balance)}
@@ -871,7 +911,12 @@ export function CustomersView() {
                         <span className="font-medium text-foreground/80">
                           Tel: {c.phone || "No phone"}
                         </span>
-                        
+                        {c.tin && (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono">TIN: {c.tin}</span>
+                          </>
+                        )}
                         {item.oldestUnpaidDays > 0 && stats.balance > 0 && (
                           <>
                             <span>·</span>
@@ -975,13 +1020,23 @@ export function CustomersView() {
 
                 {/* Card Footer Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/40">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenReceivePayment(c)}
-                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer whitespace-nowrap"
-                  >
-                    Receive Payment
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReceivePayment(c)}
+                      className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Receive Payment
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setBlankInvoice(createBlankDirectSaleTemplate(c, item.nextInvoiceNo))}
+                      className="px-3 py-1.5 rounded border border-border bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-foreground font-bold text-xs cursor-pointer whitespace-nowrap shrink-0 font-mono"
+                    >
+                      Blank Inv ({item.nextInvoiceNo})
+                    </button>
+                  </div>
 
                   <button
                     type="button"
@@ -989,7 +1044,7 @@ export function CustomersView() {
                       setLedgerCust(c);
                       setLedgerTab("unpaid");
                     }}
-                    className="px-3 py-1.5 rounded bg-primary/10 hover:bg-primary/20 text-primary dark:text-blue-300 font-bold text-xs cursor-pointer whitespace-nowrap"
+                    className="px-3 py-1.5 rounded bg-primary/10 hover:bg-primary/20 text-primary dark:text-blue-300 font-bold text-xs cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Account Ledger &amp; Statement ({stats.salesCount})
                   </button>
@@ -1123,7 +1178,7 @@ export function CustomersView() {
       {/* MODAL 2: RECEIVE CUSTOMER PAYMENT                                         */}
       {/* ========================================================================= */}
       {paymentCust && (
-        <div className="fixed inset-0 z-[60] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-4 bg-black/60">
+        <div className="fixed inset-0 z-[70] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-4 bg-black/60">
           <div className="glass-popup w-full max-w-md my-auto max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded p-5 sm:p-6 pb-8 sm:pb-6 border border-slate-400 bg-white dark:bg-slate-900 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-border">
               <div>
@@ -1155,32 +1210,47 @@ export function CustomersView() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                if (!payMethod) return;
                 const amt = Number(payAmount);
                 if (!amt || amt <= 0) return;
                 let ok = false;
                 if (paymentSaleTarget) {
-                  ok = addPaymentToSale(paymentSaleTarget.id, amt, payMethod, payNote, payDate);
+                  ok = addPaymentToSale(paymentSaleTarget.id, amt, payMethod, payRecNo.trim(), payDate, payNote.trim());
                 } else {
-                  ok = recordCustomerAccountPayment(paymentCust.id, amt, payMethod, payDate, payNote);
+                  ok = recordCustomerAccountPayment(paymentCust.id, amt, payMethod, payDate, payNote.trim(), payRecNo.trim());
                 }
                 if (ok) {
                   setPaymentCust(null);
                   setPaymentSaleTarget(null);
                   setPayAmount("");
+                  setPayRecNo("");
                   setPayNote("");
                 }
               }}
               className="space-y-3.5 text-xs"
             >
-              <div>
-                <label className="fiseha-label">Payment Date *</label>
-                <input
-                  type="date"
-                  required
-                  value={payDate}
-                  onChange={(e) => setPayDate(e.target.value)}
-                  className="fiseha-input"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="fiseha-label">REC # (Receipt No.) *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="REC-001"
+                    value={payRecNo}
+                    onChange={(e) => setPayRecNo(e.target.value)}
+                    className="fiseha-input font-mono font-bold uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="fiseha-label">Payment Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={payDate}
+                    onChange={(e) => setPayDate(e.target.value)}
+                    className="fiseha-input"
+                  />
+                </div>
               </div>
 
               <div>
@@ -1211,10 +1281,12 @@ export function CustomersView() {
               <div>
                 <label className="fiseha-label">Payment Method *</label>
                 <select
+                  required
                   value={payMethod}
-                  onChange={(e) => setPayMethod(e.target.value as "Cash" | "Transfer")}
+                  onChange={(e) => setPayMethod(e.target.value as "Cash" | "Transfer" | "")}
                   className="fiseha-input"
                 >
+                  <option value="">-- Select Payment Method --</option>
                   <option value="Cash">Cash</option>
                   <option value="Transfer">Bank Transfer</option>
                 </select>
@@ -1296,7 +1368,26 @@ export function CustomersView() {
                 >
                   Copy
                 </button>
-                <Button size="sm" onClick={() => window.print()}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const cust = activeLedgerData.customer;
+                    const invNo = activeLedgerData.nextInvoiceNo;
+                    setLedgerCust(null);
+                    setBlankInvoice(createBlankDirectSaleTemplate(cust, invNo));
+                  }}
+                >
+                  Blank Inv ({activeLedgerData.nextInvoiceNo})
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    document.body.classList.add("modal-print-active");
+                    window.focus();
+                    window.print();
+                  }}
+                >
                   Print Statement
                 </Button>
                 <button
@@ -1312,7 +1403,7 @@ export function CustomersView() {
             {/* Printable Statement Sheet */}
             <div
               id="printable-document-sheet"
-              className="printable-document p-5 sm:p-6 bg-white text-slate-900 rounded border-2 border-slate-900 space-y-4 print:m-0 print:p-4 print:border-2 print:border-slate-900 shadow-none"
+              className="printable-document printable-flow p-5 sm:p-6 bg-white text-slate-900 rounded border-2 border-slate-900 space-y-4 print:m-0 print:p-4 print:border-2 print:border-slate-900 shadow-none"
             >
               {/* Company & Customer Header */}
               <div className="border-b-2 border-slate-900 pb-3 space-y-3">
@@ -1370,19 +1461,19 @@ export function CustomersView() {
                 <div className="p-3 rounded bg-white border border-slate-400">
                   <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
                     <p className="text-[10px] font-bold uppercase text-slate-600">
-                      Block Types Sold (By Number)
+                      Unpaid HCB Types (By Number)
                     </p>
                     <p className="text-xs font-black text-slate-950 tabular-nums">
-                      Total: {formatNumber(activeLedgerData.blocksSoldSummary.totalBlocks)} pcs
+                      Total: {formatNumber(activeLedgerData.unpaidBlocksSummary.totalBlocks)} pcs
                     </p>
                   </div>
-                  {activeLedgerData.blocksSoldSummary.byType.length === 0 ? (
+                  {activeLedgerData.unpaidBlocksSummary.byType.length === 0 ? (
                     <p className="text-xs text-slate-600 font-semibold mt-2">
-                      0 blocks sold
+                      0 unpaid blocks
                     </p>
                   ) : (
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 mt-2">
-                      {activeLedgerData.blocksSoldSummary.byType.map((bt) => (
+                      {activeLedgerData.unpaidBlocksSummary.byType.map((bt) => (
                         <div
                           key={bt.hcbTypeId}
                           className="px-2 py-1 rounded border border-slate-300 bg-slate-50 text-left"
@@ -1834,10 +1925,11 @@ export function CustomersView() {
                       <table className="w-full text-xs">
                         <thead className="bg-slate-100 dark:bg-white/10 font-bold border-b border-border">
                           <tr>
+                            <th className="p-2.5 text-left">REC #</th>
                             <th className="p-2.5 text-left">Date</th>
                             <th className="p-2.5 text-left">Linked Invoice</th>
                             <th className="p-2.5 text-left">Method</th>
-                            <th className="p-2.5 text-left">Reference / Note</th>
+                            <th className="p-2.5 text-left">Note</th>
                             <th className="p-2.5 text-right">Amount Received</th>
                           </tr>
                         </thead>
@@ -1846,13 +1938,16 @@ export function CustomersView() {
                             const inv = activeLedgerData.custSales.find((s) => s.id === p.sale_id);
                             return (
                               <tr key={p.id}>
+                                <td className="p-2.5 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                  {p.reference_no || p.reference_number || "—"}
+                                </td>
                                 <td className="p-2.5 whitespace-nowrap">{formatDate(p.date)}</td>
                                 <td className="p-2.5 font-mono font-bold">
                                   {inv?.invoice_no || "Account"}
                                 </td>
                                 <td className="p-2.5 font-bold">{p.method}</td>
                                 <td className="p-2.5 text-muted-foreground">
-                                  {p.reference_no || p.reference_number || "—"}
+                                  {p.note || "—"}
                                 </td>
                                 <td className="p-2.5 text-right tabular-nums font-black text-emerald-600">
                                   {formatCurrency(p.amount)}
@@ -1978,6 +2073,10 @@ export function CustomersView() {
           }
         }}
       />
+
+      {blankInvoice && (
+        <DeliveryInvoiceModal data={blankInvoice} onClose={() => setBlankInvoice(null)} />
+      )}
     </div>
   );
 }

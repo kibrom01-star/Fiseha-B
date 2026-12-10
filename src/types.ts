@@ -35,6 +35,7 @@ export interface HcbType {
   code: string; // e.g. HCB 20
   name: string;
   blocks_per_panel: number; // e.g. 4
+  panels_per_cement_bag?: number; // e.g. 15
   default_price: number; // in ETB
   description?: string;
 }
@@ -486,6 +487,7 @@ export interface OfficialLetter {
   date: string; // YYYY-MM-DD (ISO)
   language: LetterLanguage;
   font_size: LetterFontSize;
+  is_blank?: boolean;
   recipient_name?: string;
   recipient_organization?: string;
   recipient_address?: string;
@@ -497,3 +499,36 @@ export interface OfficialLetter {
   updated_at?: string;
 }
 
+export interface SupplyAgreement {
+  id: string;
+  contract_no: string;
+  date: string; // YYYY-MM-DD (ISO)
+  supplier_name?: string;
+  supplier_address?: string;
+  supplier_city?: string;
+  supplier_woreda?: string;
+  supplier_house_no?: string;
+  supplier_tin?: string;
+  supplier_phone?: string;
+  customer_name: string;
+  customer_address?: string;
+  customer_city?: string;
+  customer_woreda?: string;
+  customer_house_no?: string;
+  customer_tin?: string;
+  customer_phone?: string;
+  price_hcb_10: string;
+  price_hcb_15: string;
+  price_hcb_20: string;
+  price_hcb_24: string;
+  transport_included: boolean;
+  transport_excluded: boolean;
+  payment_block_qty?: string;
+  payment_term_option?: string;
+  payment_term_custom?: string;
+  delivery_location?: string;
+  section_5_custom_enabled?: boolean;
+  section_5_custom_text?: string;
+  created_at: string;
+  updated_at?: string;
+}

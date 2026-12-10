@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { formatCurrency, formatDateWithDay, getNextSequentialCode, isoDate, todayISO } from "../../lib/format";
+import { formatCurrency, formatDateWithDay, getNextCustomerInvoiceNumber, getNextSequentialCode, isoDate, todayISO } from "../../lib/format";
 import { notifyError } from "../../lib/notify";
 import { useData } from "../../context/DataContext";
 import type { CustomerOrder, OrderDispatch, OrderStatus } from "../../types";
@@ -22,10 +22,12 @@ import {
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function OrdersManagementView() {
   const navigate = useNavigate();
   const {
+    company,
     orders = [],
     sales = [],
     customers = [],
@@ -46,6 +48,7 @@ export function OrdersManagementView() {
   const [statusFilter, setStatusFilter] = useState<string>("outstanding");
   const [search, setSearch] = useState("");
   const [selectedHcbType, setSelectedHcbType] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   const [pricingOrder, setPricingOrder] = useState<CustomerOrder | null>(null);
   const [unitPriceInput, setUnitPriceInput] = useState<number | "">("");
@@ -91,7 +94,7 @@ export function OrdersManagementView() {
     () => (initialDispatchDraft?.isOpen ? initialDispatchDraft?.data?.dispatchDeliveryLocation || "" : "")
   );
   const [dispatchLoadingStatus, setDispatchLoadingStatus] = useState<"Loaded by Labour" | "Not Loaded by Labour">(
-    () => (initialDispatchDraft?.isOpen ? initialDispatchDraft?.data?.dispatchLoadingStatus || "Loaded by Labour" : "Loaded by Labour")
+    () => (initialDispatchDraft?.isOpen ? initialDispatchDraft?.data?.dispatchLoadingStatus || "Not Loaded by Labour" : "Not Loaded by Labour")
   );
   const [dispatchLoadedBy, setDispatchLoadedBy] = useState<string>(
     () =>
@@ -117,7 +120,7 @@ export function OrdersManagementView() {
           setDispatchDriverName(d.data.dispatchDriverName || "");
           setDispatchDispatcherName(d.data.dispatchDispatcherName || "Rozi");
           setDispatchDeliveryLocation(d.data.dispatchDeliveryLocation || "");
-          setDispatchLoadingStatus(d.data.dispatchLoadingStatus || "Loaded by Labour");
+          setDispatchLoadingStatus(d.data.dispatchLoadingStatus || "Not Loaded by Labour");
           setDispatchLoadedBy(d.data.dispatchLoadedBy || "Abebe & Team (Labour Loading Crew)");
           setDispatchNotes(d.data.dispatchNotes || "");
           setDispatchDraftRecovered(true);
@@ -206,18 +209,18 @@ export function OrdersManagementView() {
     setDispatchDraftRecovered(false);
     setDispatchOrder(order);
     const orderItems = order.items && order.items.length > 0 ? order.items : null;
-    const firstPendingItem = orderItems
-      ? orderItems.find((it) => it.quantity - (it.dispatched_quantity || 0) > 0) || orderItems[0]
-      : null;
-    const targetHcbId = firstPendingItem ? firstPendingItem.hcb_type_id : order.hcb_type_id;
-    const rem = firstPendingItem
-      ? Math.max(0, firstPendingItem.quantity - (firstPendingItem.dispatched_quantity || 0))
+    const isMultiOrder = Boolean(orderItems && orderItems.length > 1);
+    const targetHcbId = isMultiOrder ? "" : (orderItems?.[0]?.hcb_type_id || order.hcb_type_id);
+    const rem = isMultiOrder
+      ? 0
+      : orderItems?.[0]
+      ? Math.max(0, orderItems[0].quantity - (orderItems[0].dispatched_quantity || 0))
       : Math.max(0, order.quantity - (order.dispatched_quantity || 0));
 
     setDispatchLines([
       {
         hcb_type_id: targetHcbId,
-        machine_id: getBestMachineForType(targetHcbId),
+        machine_id: "",
         quantity: rem > 0 ? rem : "",
       },
     ]);
@@ -227,7 +230,7 @@ export function OrdersManagementView() {
     setDispatchDriverName("");
     setDispatchDispatcherName("Rozi");
     setDispatchDeliveryLocation(order.delivery_location || "");
-    setDispatchLoadingStatus(order.loading_status || "Loaded by Labour");
+    setDispatchLoadingStatus("Not Loaded by Labour");
     setDispatchLoadedBy(getLastLoadedBy({ sales, orders }));
     setDispatchNotes("");
   };
@@ -251,7 +254,7 @@ export function OrdersManagementView() {
     setDispatchDriverName(dispatch.driver_name || "");
     setDispatchDispatcherName(dispatch.dispatcher_name || "Rozi");
     setDispatchDeliveryLocation(dispatch.delivery_location || order.delivery_location || "");
-    setDispatchLoadingStatus(dispatch.loading_status || "Loaded by Labour");
+    setDispatchLoadingStatus(dispatch.loading_status || "Not Loaded by Labour");
     setDispatchLoadedBy(dispatch.loaded_by || "Abebe & Team (Labour Loading Crew)");
     setDispatchNotes(dispatch.notes || "");
   };
@@ -259,18 +262,14 @@ export function OrdersManagementView() {
   const handleAddDispatchLine = () => {
     if (!dispatchOrder) return;
     const orderItems = dispatchOrder.items && dispatchOrder.items.length > 0 ? dispatchOrder.items : null;
-    const usedIds = new Set(dispatchLines.map((l) => l.hcb_type_id));
-    const nextItem =
-      orderItems?.find((it) => !usedIds.has(it.hcb_type_id) && getTypeRemainingForDispatchModal(dispatchOrder, it.hcb_type_id) > 0) ||
-      orderItems?.find((it) => !usedIds.has(it.hcb_type_id)) ||
-      orderItems?.[0];
-    const nextHcbId = nextItem?.hcb_type_id || dispatchOrder.hcb_type_id;
-    const rem = getTypeRemainingForDispatchModal(dispatchOrder, nextHcbId);
+    const isMultiOrder = Boolean(orderItems && orderItems.length > 1);
+    const nextHcbId = isMultiOrder ? "" : (orderItems?.[0]?.hcb_type_id || dispatchOrder.hcb_type_id);
+    const rem = nextHcbId ? getTypeRemainingForDispatchModal(dispatchOrder, nextHcbId) : 0;
     setDispatchLines((prev) => [
       ...prev,
       {
         hcb_type_id: nextHcbId,
-        machine_id: getBestMachineForType(nextHcbId),
+        machine_id: "",
         quantity: rem > 0 ? rem : "",
       },
     ]);
@@ -286,9 +285,6 @@ export function OrdersManagementView() {
         if (i !== idx) return line;
         const updated = { ...line, ...patch };
         if (patch.hcb_type_id && patch.hcb_type_id !== line.hcb_type_id && dispatchOrder) {
-          if (!patch.machine_id) {
-            updated.machine_id = getBestMachineForType(patch.hcb_type_id);
-          }
           if (!editingDispatch && patch.quantity === undefined) {
             const rem = getTypeRemainingForDispatchModal(dispatchOrder, patch.hcb_type_id);
             updated.quantity = rem > 0 ? rem : "";
@@ -302,16 +298,25 @@ export function OrdersManagementView() {
   const handleSaveDispatch = (e?: React.FormEvent, shouldPrint = true) => {
     e?.preventDefault();
     if (!dispatchOrder) return;
+    const isMultiOrder = Boolean(dispatchOrder.items && dispatchOrder.items.length > 1);
+    if (isMultiOrder && dispatchLines.some((l) => Number(l.quantity) > 0 && !l.hcb_type_id)) {
+      notifyError("Please select a block type for each trip load item.");
+      return;
+    }
+    if (dispatchLines.some((l) => Number(l.quantity) > 0 && !l.machine_id)) {
+      notifyError("Please select a Source Machine Line for each trip load item.");
+      return;
+    }
     const validLines = dispatchLines
       .map((l) => ({
-        hcb_type_id: l.hcb_type_id || dispatchOrder.hcb_type_id,
-        machine_id: l.machine_id || machines[0]?.id || "m-1",
+        hcb_type_id: isMultiOrder ? l.hcb_type_id : (l.hcb_type_id || dispatchOrder.hcb_type_id),
+        machine_id: l.machine_id,
         quantity: Number(l.quantity) || 0,
       }))
-      .filter((l) => l.quantity > 0);
+      .filter((l) => l.hcb_type_id && l.machine_id && l.quantity > 0);
 
     if (validLines.length === 0) {
-      notifyError("Please enter a valid trip quantity for at least one block type.");
+      notifyError("Please select a block type and enter a valid trip quantity.");
       return;
     }
 
@@ -406,7 +411,7 @@ export function OrdersManagementView() {
         dispatcher_name: dispatchDispatcherName.trim() || "Rozi",
         delivery_location: dispatchDeliveryLocation.trim(),
         loading_status: dispatchLoadingStatus,
-        loaded_by: dispatchLoadedBy.trim(),
+        loaded_by: dispatchLoadingStatus === "Loaded by Labour" ? dispatchLoadedBy.trim() : "",
         notes: dispatchNotes.trim(),
       });
       if (ok) {
@@ -421,7 +426,11 @@ export function OrdersManagementView() {
     }
 
     const nextTripNumber = getNextTripNumber(dispatchOrder.dispatches);
-    const nextInvoiceNo = getNextSequentialCode(sales.map((s) => s.invoice_no), "INV", 3);
+    const nextInvoiceNo = getNextCustomerInvoiceNumber(
+      sales.map((s) => s.invoice_no),
+      dispatchOrder.customer_name,
+      3
+    );
 
     const ok = dispatchOrderLoad(dispatchOrder.id, {
       date: dispatchDate,
@@ -435,7 +444,7 @@ export function OrdersManagementView() {
       dispatcher_name: dispatchDispatcherName.trim() || "Rozi",
       delivery_location: dispatchDeliveryLocation.trim(),
       loading_status: dispatchLoadingStatus,
-      loaded_by: dispatchLoadedBy.trim(),
+      loaded_by: dispatchLoadingStatus === "Loaded by Labour" ? dispatchLoadedBy.trim() : "",
       notes: dispatchNotes.trim(),
     });
     if (ok) {
@@ -452,9 +461,9 @@ export function OrdersManagementView() {
 
   // Create / Edit Order Modal State (supports 1 or multiple block types in one order)
   const makeDefaultOrderItem = () => ({
-    hcb_type_id: hcbTypes[0]?.id || "hcb-20",
+    hcb_type_id: "",
     quantity: "" as number | "",
-    unit_price: (hcbTypes[0]?.default_price ?? "") as number | "",
+    unit_price: "" as number | "",
     dispatched_quantity: 0,
   });
 
@@ -466,13 +475,13 @@ export function OrdersManagementView() {
     customer_name: "",
     customer_phone: "",
     customer_tin: "",
-    customer_account_type: "Corporate" as "Corporate" | "Individual",
+    customer_account_type: "" as "Corporate" | "Individual" | "",
     items: [makeDefaultOrderItem()],
     delivery_location: "",
-    loading_status: "Loaded by Labour" as "Loaded by Labour" | "Not Loaded by Labour",
+    loading_status: "Not Loaded by Labour" as "Loaded by Labour" | "Not Loaded by Labour",
     customer_notes: "",
     paid_amount: "" as number | "",
-    payment_method: "Cash" as "Cash" | "Transfer",
+    payment_method: "" as "Cash" | "Transfer" | "",
     owner_notes: "",
     with_vat: false,
   });
@@ -494,13 +503,13 @@ export function OrdersManagementView() {
     customer_name: string;
     customer_phone: string;
     customer_tin: string;
-    customer_account_type: "Corporate" | "Individual";
+    customer_account_type: "Corporate" | "Individual" | "";
     items: Array<{ hcb_type_id: string; quantity: number | ""; unit_price: number | ""; dispatched_quantity?: number }>;
     delivery_location: string;
     loading_status: "Loaded by Labour" | "Not Loaded by Labour";
     customer_notes: string;
     paid_amount: number | "";
-    payment_method: "Cash" | "Transfer";
+    payment_method: "Cash" | "Transfer" | "";
     owner_notes: string;
     with_vat: boolean;
   }>(() => initialOrderDraft?.data?.newOrderForm || makeEmptyOrderForm());
@@ -594,7 +603,7 @@ export function OrdersManagementView() {
       customer_account_type: order.customer_account_type || "Corporate",
       items: itemsList,
       delivery_location: order.delivery_location || "",
-      loading_status: order.loading_status || "Loaded by Labour",
+      loading_status: order.loading_status || "Not Loaded by Labour",
       customer_notes: order.customer_notes || "",
       paid_amount: paidVal > 0 ? paidVal : "",
       payment_method: order.payment_method || "Cash",
@@ -640,16 +649,14 @@ export function OrdersManagementView() {
   );
 
   const handleAddNewOrderItem = () => {
-    const usedIds = new Set(newOrderForm.items.map((it) => it.hcb_type_id));
-    const nextType = hcbTypes.find((t: { id: string }) => !usedIds.has(t.id)) || hcbTypes[0];
     setNewOrderForm((prev) => ({
       ...prev,
       items: [
         ...prev.items,
         {
-          hcb_type_id: nextType?.id || "hcb-20",
+          hcb_type_id: "",
           quantity: "",
-          unit_price: nextType?.default_price ?? "",
+          unit_price: "",
         },
       ],
     }));
@@ -671,10 +678,14 @@ export function OrdersManagementView() {
       items: prev.items.map((item, idx) => {
         if (idx !== index) return item;
         const updated = { ...item, ...patch };
-        if (patch.hcb_type_id && patch.unit_price === undefined) {
-          const matchedType = hcbTypes.find((t: { id: string; default_price?: number }) => t.id === patch.hcb_type_id);
-          if (matchedType?.default_price !== undefined) {
-            updated.unit_price = matchedType.default_price;
+        if (patch.hcb_type_id !== undefined && patch.unit_price === undefined) {
+          if (patch.hcb_type_id === "") {
+            updated.unit_price = "";
+          } else {
+            const matchedType = hcbTypes.find((t: { id: string; default_price?: number }) => t.id === patch.hcb_type_id);
+            if (matchedType?.default_price !== undefined) {
+              updated.unit_price = matchedType.default_price;
+            }
           }
         }
         return updated;
@@ -762,7 +773,11 @@ export function OrdersManagementView() {
       const q = Number(it.quantity);
       const p = Number(it.unit_price);
       const minDisp = Number(it.dispatched_quantity) || 0;
-      if (!it.hcb_type_id || !q || q <= 0) {
+      if (!it.hcb_type_id) {
+        notifyError(`Please select an HCB Type on item #${i + 1}.`);
+        return;
+      }
+      if (!q || q <= 0) {
         notifyError(`Please enter a valid quantity greater than 0 on item #${i + 1}.`);
         return;
       }
@@ -782,6 +797,15 @@ export function OrdersManagementView() {
       });
     }
 
+    if (!newOrderForm.customer_account_type) {
+      notifyError("Please select a Customer Type.");
+      return;
+    }
+    if (newOrderPaymentType !== "unpaid" && !newOrderForm.payment_method) {
+      notifyError("Please select a Payment Method.");
+      return;
+    }
+
     const totalQty = cleanItems.reduce((sum, it) => sum + it.quantity, 0);
     const totalOrderVal = cleanItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
     const finalPaidAmount =
@@ -790,6 +814,8 @@ export function OrdersManagementView() {
         : newOrderPaymentType === "partial"
         ? Number(newOrderForm.paid_amount) || 0
         : 0;
+    const resolvedAccountType = newOrderForm.customer_account_type;
+    const resolvedPayMethod = (newOrderForm.payment_method || "Cash") as "Cash" | "Transfer";
 
     if (editingOrderId) {
       const existing = orders.find((o) => o.id === editingOrderId);
@@ -810,7 +836,7 @@ export function OrdersManagementView() {
         customer_name: newOrderForm.customer_name.trim(),
         customer_phone: newOrderForm.customer_phone.trim(),
         customer_tin: newOrderForm.customer_tin.trim() || undefined,
-        customer_account_type: newOrderForm.customer_account_type,
+        customer_account_type: resolvedAccountType,
         items: cleanItems.map((it) => ({
           hcb_type_id: it.hcb_type_id,
           quantity: it.quantity,
@@ -822,7 +848,7 @@ export function OrdersManagementView() {
         customer_notes: newOrderForm.customer_notes.trim() || undefined,
         owner_notes: newOrderForm.owner_notes.trim() || undefined,
         paid_amount: finalPaidAmount,
-        payment_method: newOrderForm.payment_method,
+        payment_method: resolvedPayMethod,
         with_vat: Boolean(newOrderForm.with_vat),
         status: newOrderForm.status,
       });
@@ -837,7 +863,7 @@ export function OrdersManagementView() {
       customer_name: newOrderForm.customer_name.trim(),
       customer_phone: newOrderForm.customer_phone.trim(),
       customer_tin: newOrderForm.customer_tin.trim() || undefined,
-      customer_account_type: newOrderForm.customer_account_type,
+      customer_account_type: resolvedAccountType,
       hcb_type_id: cleanItems[0].hcb_type_id,
       quantity: totalQty,
       unit_price: cleanItems[0].unit_price,
@@ -847,7 +873,7 @@ export function OrdersManagementView() {
       customer_notes: newOrderForm.customer_notes.trim() || undefined,
       owner_notes: newOrderForm.owner_notes.trim() || undefined,
       paid_amount: finalPaidAmount,
-      payment_method: newOrderForm.payment_method,
+      payment_method: resolvedPayMethod,
       with_vat: Boolean(newOrderForm.with_vat),
     });
     closeCreateOrderModal();
@@ -893,8 +919,9 @@ export function OrdersManagementView() {
         );
       }
       return true;
-    });
-  }, [orders, statusFilter, selectedHcbType, search]);
+    })
+    .sort((a, b) => compareByDate(a.created_at, b.created_at, dateSortOrder, a.created_at, b.created_at));
+  }, [orders, statusFilter, selectedHcbType, search, dateSortOrder]);
 
   // Outstanding Orders & Production Shortage Breakdown
   const outstandingMetrics = useMemo(() => {
@@ -1175,9 +1202,9 @@ export function OrdersManagementView() {
           </button>
         </div>
 
-        {/* Search & HCB Type Filter */}
+        {/* Search, HCB Type & Date Order Filter */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-1">
-          <div className="sm:col-span-8">
+          <div className="sm:col-span-6">
             <input
               type="text"
               placeholder="Search by order number, customer name, phone, site address or invoice..."
@@ -1186,7 +1213,7 @@ export function OrdersManagementView() {
               className="fiseha-input text-xs"
             />
           </div>
-          <div className="sm:col-span-4">
+          <div className="sm:col-span-3">
             <select
               value={selectedHcbType}
               onChange={(e) => setSelectedHcbType(e.target.value)}
@@ -1198,6 +1225,16 @@ export function OrdersManagementView() {
                   {t.code}
                 </option>
               ))}
+            </select>
+          </div>
+          <div className="sm:col-span-3">
+            <select
+              value={dateSortOrder}
+              onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+              className="fiseha-input text-xs"
+            >
+              <option value="desc">Date: Newest First</option>
+              <option value="asc">Date: Oldest First</option>
             </select>
           </div>
         </div>
@@ -1751,17 +1788,19 @@ export function OrdersManagementView() {
                   </select>
                 </div>
                 <div className="sm:col-span-4">
-                  <label className="fiseha-label">Customer Type</label>
+                  <label className="fiseha-label">Customer Type *</label>
                   <select
+                    required
                     value={newOrderForm.customer_account_type}
                     onChange={(e) =>
                       setNewOrderForm({
                         ...newOrderForm,
-                        customer_account_type: e.target.value as "Corporate" | "Individual",
+                        customer_account_type: e.target.value as "Corporate" | "Individual" | "",
                       })
                     }
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Customer Type --</option>
                     <option value="Corporate">Corporate / Contractor</option>
                     <option value="Individual">Individual</option>
                   </select>
@@ -1841,11 +1880,13 @@ export function OrdersManagementView() {
                               HCB Type
                             </label>
                             <select
+                              required
                               value={item.hcb_type_id}
                               disabled={dispQty > 0}
                               onChange={(e) => handleUpdateNewOrderItem(idx, { hcb_type_id: e.target.value })}
                               className="fiseha-input disabled:opacity-70"
                             >
+                              <option value="">-- Select HCB Type --</option>
                               {hcbTypes.map((t: { id: string; code: string }) => (
                                 <option key={t.id} value={t.id}>
                                   {t.code}
@@ -2028,17 +2069,19 @@ export function OrdersManagementView() {
                       />
                     </div>
                     <div>
-                      <label className="fiseha-label">Payment Method</label>
+                      <label className="fiseha-label">Payment Method *</label>
                       <select
+                        required
                         value={newOrderForm.payment_method}
                         onChange={(e) =>
                           setNewOrderForm({
                             ...newOrderForm,
-                            payment_method: e.target.value as "Cash" | "Transfer",
+                            payment_method: e.target.value as "Cash" | "Transfer" | "",
                           })
                         }
                         className="fiseha-input"
                       >
+                        <option value="">-- Select Payment Method --</option>
                         <option value="Cash">Cash</option>
                         <option value="Transfer">Bank Transfer</option>
                       </select>
@@ -2060,19 +2103,20 @@ export function OrdersManagementView() {
                 </div>
                 <div>
                   <label className="fiseha-label">Loading Status</label>
-                  <select
-                    value={newOrderForm.loading_status}
-                    onChange={(e) =>
-                      setNewOrderForm({
-                        ...newOrderForm,
-                        loading_status: e.target.value as "Loaded by Labour" | "Not Loaded by Labour",
-                      })
-                    }
-                    className="fiseha-input font-bold"
-                  >
-                    <option value="Loaded by Labour">Loaded by Labour</option>
-                    <option value="Not Loaded by Labour">Not Loaded by Labour</option>
-                  </select>
+                  <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newOrderForm.loading_status === "Loaded by Labour"}
+                      onChange={(e) =>
+                        setNewOrderForm({
+                          ...newOrderForm,
+                          loading_status: e.target.checked ? "Loaded by Labour" : "Not Loaded by Labour",
+                        })
+                      }
+                      className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                    />
+                    <span className="text-xs font-bold text-foreground">Loaded by Labour</span>
+                  </label>
                 </div>
               </div>
 
@@ -2276,15 +2320,21 @@ export function OrdersManagementView() {
 
                     <div className="space-y-2.5">
                       {dispatchLines.map((line, idx) => {
-                        const typeInfo = orderProgressItems.find((p) => p.hcb_type_id === line.hcb_type_id) || orderProgressItems[0];
+                        const typeInfo = line.hcb_type_id
+                          ? orderProgressItems.find((p) => p.hcb_type_id === line.hcb_type_id)
+                          : undefined;
                         const maxForType = typeInfo?.remaining ?? 0;
-                        const totalReqForThisType = requestedByType.get(line.hcb_type_id) || 0;
+                        const totalReqForThisType = line.hcb_type_id ? (requestedByType.get(line.hcb_type_id) || 0) : 0;
                         const qNum = Number(line.quantity) || 0;
-                        const restoredOnMachine = existingOldByMachineType.get(`${line.machine_id}|${line.hcb_type_id}`) || 0;
-                        const availStock = getHcbStock(line.machine_id, line.hcb_type_id) + restoredOnMachine;
-                        const exceedsOrder = totalReqForThisType > maxForType;
-                        const exceedsStock = qNum > availStock;
-                        if (qNum <= 0 || exceedsOrder || exceedsStock) {
+                        const restoredOnMachine = line.hcb_type_id
+                          ? (existingOldByMachineType.get(`${line.machine_id}|${line.hcb_type_id}`) || 0)
+                          : 0;
+                        const availStock = line.hcb_type_id
+                          ? getHcbStock(line.machine_id, line.hcb_type_id) + restoredOnMachine
+                          : 0;
+                        const exceedsOrder = Boolean(line.hcb_type_id) && totalReqForThisType > maxForType;
+                        const exceedsStock = Boolean(line.hcb_type_id) && qNum > availStock;
+                        if (!line.hcb_type_id || qNum <= 0 || exceedsOrder || exceedsStock) {
                           hasAnyLineError = true;
                         }
 
@@ -2315,10 +2365,12 @@ export function OrdersManagementView() {
                                 </label>
                                 {isMultiOrder && orderItems ? (
                                   <select
+                                    required
                                     value={line.hcb_type_id}
                                     onChange={(e) => handleUpdateDispatchLine(idx, { hcb_type_id: e.target.value })}
                                     className="fiseha-input font-bold"
                                   >
+                                    <option value="">-- Select HCB Type --</option>
                                     {orderItems.map((it) => {
                                       const t = hcbTypes.find((x: { id: string; code: string }) => x.id === it.hcb_type_id);
                                       const rem = getTypeRemainingForDispatchModal(dispatchOrder, it.hcb_type_id);
@@ -2341,16 +2393,20 @@ export function OrdersManagementView() {
                                   Source Machine Line *
                                 </label>
                                 <select
+                                  required
                                   value={line.machine_id}
                                   onChange={(e) => handleUpdateDispatchLine(idx, { machine_id: e.target.value })}
                                   className="fiseha-input font-bold"
                                 >
+                                  <option value="">-- Select Machine --</option>
                                   {machines.map((m: { id: string; code: string }) => {
-                                    const extra = existingOldByMachineType.get(`${m.id}|${line.hcb_type_id}`) || 0;
-                                    const stock = getHcbStock(m.id, line.hcb_type_id) + extra;
+                                    const extra = line.hcb_type_id ? (existingOldByMachineType.get(`${m.id}|${line.hcb_type_id}`) || 0) : 0;
+                                    const stock = line.hcb_type_id ? getHcbStock(m.id, line.hcb_type_id) + extra : 0;
                                     return (
                                       <option key={m.id} value={m.id}>
-                                        {m.code} ({stock.toLocaleString()} avail.)
+                                        {line.hcb_type_id
+                                          ? `${m.code} (${stock.toLocaleString()} avail.)`
+                                          : m.code}
                                       </option>
                                     );
                                   })}

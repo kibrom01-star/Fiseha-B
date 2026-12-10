@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useData } from "../../context/DataContext";
-import { formatCurrency, formatDateWithDay, formatNumber, formatTime, getNextSequentialCode, getSaleNetRevenue, todayISO } from "../../lib/format";
+import { formatCurrency, formatDateWithDay, formatNumber, formatTime, getNextCustomerInvoiceNumber, getSaleNetRevenue, isoDate, todayISO } from "../../lib/format";
 import { notifySuccess, notifyError } from "../../lib/notify";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import { formatEthiopianDate } from "../../lib/ethiopianCalendar";
@@ -10,10 +10,12 @@ import { buildOrderProgressByType, projectOrderAfterDispatch } from "../../lib/i
 import { LoadedByField } from "../common/LoadedByField";
 import { getLastLoadedBy } from "../../lib/loadedByHistory";
 import { getNextTripNumber } from "../../lib/tripOrder";
+import { compareByDate } from "../../lib/dateSort";
 
 export function Dashboard() {
   const navigate = useNavigate();
   const {
+    company,
     sales,
     customers = [],
     expenseToday,
@@ -86,7 +88,7 @@ export function Dashboard() {
     const now = new Date();
     const yesterday = new Date(now);
     yesterday.setDate(now.getDate() - 1);
-    const yStr = yesterday.toISOString().split("T")[0];
+    const yStr = isoDate(yesterday);
     const yesterdayBlocks = productions
       .filter((p) => p.date === yStr)
       .reduce((acc, p) => acc + (Number(p.good_blocks) || 0), 0);
@@ -308,8 +310,8 @@ export function Dashboard() {
   const [dspDriverName, setDspDriverName] = useState<string>("");
   const [dspDispatcherName, setDspDispatcherName] = useState<string>("Rozi");
   const [dspDeliveryLocation, setDspDeliveryLocation] = useState<string>("");
-  const [dspLoadingStatus, setDspLoadingStatus] = useState<"Loaded by Labour" | "Not Loaded by Labour">("Loaded by Labour");
-  const [dspLoadedBy, setDspLoadedBy] = useState<string>("Abebe & Team (Labour Loading Crew)");
+  const [dspLoadingStatus, setDspLoadingStatus] = useState<"Loaded by Labour" | "Not Loaded by Labour">("Not Loaded by Labour");
+  const [dspLoadedBy, setDspLoadedBy] = useState<string>("");
   const [dspNotes, setDspNotes] = useState<string>("");
   const [activeInvoice, setActiveInvoice] = useState<DeliveryInvoiceData | null>(null);
 
@@ -321,8 +323,8 @@ export function Dashboard() {
   }, [orders]);
 
   const activeDspOrder = useMemo(() => {
-    if (!readyOrdersForDispatch.length) return null;
-    return readyOrdersForDispatch.find((o) => o.id === dspOrderId) || readyOrdersForDispatch[0];
+    if (!dspOrderId) return null;
+    return readyOrdersForDispatch.find((o) => o.id === dspOrderId) || null;
   }, [readyOrdersForDispatch, dspOrderId]);
 
   const initDashboardDispatchForOrder = (order: (typeof orders)[0] | null) => {
@@ -331,18 +333,17 @@ export function Dashboard() {
       return;
     }
     const orderItems = order.items && order.items.length > 0 ? order.items : null;
-    const firstPendingItem = orderItems
-      ? orderItems.find((it) => it.quantity - (it.dispatched_quantity || 0) > 0) || orderItems[0]
-      : null;
-    const targetHcbId = firstPendingItem ? firstPendingItem.hcb_type_id : order.hcb_type_id;
-    const rem = firstPendingItem
-      ? Math.max(0, firstPendingItem.quantity - (firstPendingItem.dispatched_quantity || 0))
+    const isMultiOrder = Boolean(orderItems && orderItems.length > 1);
+    const targetHcbId = isMultiOrder ? "" : (orderItems?.[0]?.hcb_type_id || order.hcb_type_id);
+    const rem = isMultiOrder
+      ? 0
+      : orderItems?.[0]
+      ? Math.max(0, orderItems[0].quantity - (orderItems[0].dispatched_quantity || 0))
       : Math.max(0, order.quantity - (order.dispatched_quantity || 0));
-    const bestMachine = machines.find((m) => getHcbStock(m.id, targetHcbId) > 0) || machines[0];
     setDspLines([
       {
         hcb_type_id: targetHcbId,
-        machine_id: bestMachine?.id || "m-1",
+        machine_id: "",
         quantity: rem > 0 ? rem : "",
       },
     ]);
@@ -353,41 +354,37 @@ export function Dashboard() {
     if (!activeDspOrder) return [];
     if (dspLines.length > 0) return dspLines;
     const orderItems = activeDspOrder.items && activeDspOrder.items.length > 0 ? activeDspOrder.items : null;
-    const firstPending = orderItems
-      ? orderItems.find((it) => it.quantity - (it.dispatched_quantity || 0) > 0) || orderItems[0]
-      : null;
-    const hcbId = firstPending ? firstPending.hcb_type_id : activeDspOrder.hcb_type_id;
-    const rem = firstPending
-      ? Math.max(0, firstPending.quantity - (firstPending.dispatched_quantity || 0))
+    const isMultiOrder = Boolean(orderItems && orderItems.length > 1);
+    const hcbId = isMultiOrder ? "" : (orderItems?.[0]?.hcb_type_id || activeDspOrder.hcb_type_id);
+    const rem = isMultiOrder
+      ? 0
+      : orderItems?.[0]
+      ? Math.max(0, orderItems[0].quantity - (orderItems[0].dispatched_quantity || 0))
       : Math.max(0, activeDspOrder.quantity - (activeDspOrder.dispatched_quantity || 0));
-    const bestMachine = machines.find((m) => getHcbStock(m.id, hcbId) > 0) || machines[0];
     return [
       {
         hcb_type_id: hcbId,
-        machine_id: bestMachine?.id || "m-1",
+        machine_id: "",
         quantity: rem > 0 ? rem : ("" as const),
       },
     ];
-  }, [activeDspOrder, dspLines, machines, getHcbStock]);
+  }, [activeDspOrder, dspLines]);
 
   const handleAddDspLine = () => {
     if (!activeDspOrder) return;
     const orderItems = activeDspOrder.items && activeDspOrder.items.length > 0 ? activeDspOrder.items : null;
-    const usedIds = new Set(resolvedDspLines.map((l) => l.hcb_type_id));
-    const nextItem =
-      orderItems?.find((it) => !usedIds.has(it.hcb_type_id) && it.quantity - (it.dispatched_quantity || 0) > 0) ||
-      orderItems?.find((it) => !usedIds.has(it.hcb_type_id)) ||
-      orderItems?.[0];
-    const nextHcbId = nextItem?.hcb_type_id || activeDspOrder.hcb_type_id;
-    const rem = nextItem
-      ? Math.max(0, nextItem.quantity - (nextItem.dispatched_quantity || 0))
+    const isMultiOrder = Boolean(orderItems && orderItems.length > 1);
+    const nextHcbId = isMultiOrder ? "" : (orderItems?.[0]?.hcb_type_id || activeDspOrder.hcb_type_id);
+    const rem = isMultiOrder
+      ? 0
+      : orderItems?.[0]
+      ? Math.max(0, orderItems[0].quantity - (orderItems[0].dispatched_quantity || 0))
       : Math.max(0, activeDspOrder.quantity - (activeDspOrder.dispatched_quantity || 0));
-    const bestMachine = machines.find((m) => getHcbStock(m.id, nextHcbId) > 0) || machines[0];
     setDspLines([
       ...resolvedDspLines,
       {
         hcb_type_id: nextHcbId,
-        machine_id: bestMachine?.id || "m-1",
+        machine_id: "",
         quantity: rem > 0 ? rem : ("" as const),
       },
     ]);
@@ -400,8 +397,6 @@ export function Dashboard() {
         if (i !== idx) return line;
         const updated: DashboardDispatchLine = { ...line, ...patch };
         if (patch.hcb_type_id && patch.hcb_type_id !== line.hcb_type_id && activeDspOrder) {
-          const bestMachine = machines.find((m) => getHcbStock(m.id, patch.hcb_type_id!) > 0) || machines[0];
-          if (bestMachine && !patch.machine_id) updated.machine_id = bestMachine.id;
           const matchedItem = activeDspOrder.items?.find((it) => it.hcb_type_id === patch.hcb_type_id);
           const rem = matchedItem
             ? Math.max(0, matchedItem.quantity - (matchedItem.dispatched_quantity || 0))
@@ -425,16 +420,25 @@ export function Dashboard() {
       notifyError("Please select a customer order to dispatch.");
       return;
     }
+    const isMultiOrder = Boolean(activeDspOrder.items && activeDspOrder.items.length > 1);
+    if (isMultiOrder && resolvedDspLines.some((l) => Number(l.quantity) > 0 && !l.hcb_type_id)) {
+      notifyError("Please select a block type for each trip load item.");
+      return;
+    }
+    if (resolvedDspLines.some((l) => Number(l.quantity) > 0 && !l.machine_id)) {
+      notifyError("Please select a Yard Stack machine for each trip load item.");
+      return;
+    }
     const validLines = resolvedDspLines
       .map((l) => ({
-        hcb_type_id: l.hcb_type_id || activeDspOrder.hcb_type_id,
-        machine_id: l.machine_id || machines[0]?.id || "m-1",
+        hcb_type_id: isMultiOrder ? l.hcb_type_id : (l.hcb_type_id || activeDspOrder.hcb_type_id),
+        machine_id: l.machine_id,
         quantity: Number(l.quantity) || 0,
       }))
-      .filter((l) => l.quantity > 0);
+      .filter((l) => l.hcb_type_id && l.machine_id && l.quantity > 0);
 
     if (validLines.length === 0) {
-      notifyError("Please enter a valid trip quantity.");
+      notifyError("Please select a block type and enter a valid trip quantity.");
       return;
     }
 
@@ -451,7 +455,11 @@ export function Dashboard() {
     });
 
     const nextTripNumber = getNextTripNumber(activeDspOrder.dispatches);
-    const nextInvoiceNo = getNextSequentialCode(sales.map((s) => s.invoice_no), "INV", 3);
+    const nextInvoiceNo = getNextCustomerInvoiceNumber(
+      sales.map((s) => s.invoice_no),
+      activeDspOrder.customer_name,
+      3
+    );
 
     const ok = dispatchOrderLoad(activeDspOrder.id, {
       date: dspDate,
@@ -465,7 +473,7 @@ export function Dashboard() {
       delivery_location: dspDeliveryLocation.trim(),
       fs_no: dspFsNo.trim() || undefined,
       loading_status: dspLoadingStatus,
-      loaded_by: dspLoadedBy.trim(),
+      loaded_by: dspLoadingStatus === "Loaded by Labour" ? dspLoadedBy.trim() : "",
       notes: dspNotes.trim(),
     });
     if (ok) {
@@ -553,10 +561,12 @@ export function Dashboard() {
     {
       label: "Dispatch",
       onClick: () => {
+        setDspOrderId("");
         setDspFsNo("");
         setDspDispatcherName("Rozi");
-        setDspLoadedBy(getLastLoadedBy({ sales, orders }));
-        initDashboardDispatchForOrder(activeDspOrder);
+        setDspLoadingStatus("Not Loaded by Labour");
+        setDspLoadedBy("");
+        initDashboardDispatchForOrder(null);
         setDashboardDispatchOpen(true);
       },
     },
@@ -614,11 +624,7 @@ export function Dashboard() {
     });
 
     return [...sales]
-      .sort((a, b) => {
-        const dDiff = new Date(b.date).getTime() - new Date(a.date).getTime();
-        if (dDiff !== 0) return dDiff;
-        return new Date(b.created_at || b.date).getTime() - new Date(a.created_at || a.date).getTime();
-      })
+      .sort((a, b) => compareByDate(a.date, b.date, "desc", a.created_at, b.created_at))
       .slice(0, 8)
       .map((s) => {
         const paidAmount = payments
@@ -1101,6 +1107,7 @@ export function Dashboard() {
                   }}
                   className="fiseha-input font-bold"
                 >
+                  <option value="">-- Select Customer Order --</option>
                   {readyOrdersForDispatch.map((o) => {
                     const remaining = Math.max(0, (o.quantity || 0) - (o.dispatched_quantity || 0));
                     return (
@@ -1191,7 +1198,7 @@ export function Dashboard() {
                   const maxForType = matchedItem
                     ? Math.max(0, matchedItem.quantity - (matchedItem.dispatched_quantity || 0))
                     : Math.max(0, (activeDspOrder?.quantity || 0) - (activeDspOrder?.dispatched_quantity || 0));
-                  const availStock = getHcbStock(line.machine_id, line.hcb_type_id);
+                  const availStock = line.hcb_type_id ? getHcbStock(line.machine_id, line.hcb_type_id) : 0;
                   const tObj = hcbTypes.find((h) => h.id === line.hcb_type_id);
 
                   return (
@@ -1217,10 +1224,12 @@ export function Dashboard() {
                           </label>
                           {isMultiOrder && orderItems ? (
                             <select
+                              required
                               value={line.hcb_type_id}
                               onChange={(e) => handleUpdateDspLine(idx, { hcb_type_id: e.target.value })}
                               className="fiseha-input font-bold"
                             >
+                              <option value="">-- Select HCB Type --</option>
                               {orderItems.map((it) => {
                                 const t = hcbTypes.find((h) => h.id === it.hcb_type_id);
                                 const rem = Math.max(0, it.quantity - (it.dispatched_quantity || 0));
@@ -1239,18 +1248,20 @@ export function Dashboard() {
                         </div>
                         <div>
                           <label className="block text-[10px] font-bold text-muted-foreground uppercase mb-0.5">
-                            Yard Stack
+                            Yard Stack *
                           </label>
                           <select
+                            required
                             value={line.machine_id}
                             onChange={(e) => handleUpdateDspLine(idx, { machine_id: e.target.value })}
                             className="fiseha-input"
                           >
+                            <option value="">-- Select Machine --</option>
                             {machines.map((m) => {
-                              const stock = activeDspOrder ? getHcbStock(m.id, line.hcb_type_id) : 0;
+                              const stock = activeDspOrder && line.hcb_type_id ? getHcbStock(m.id, line.hcb_type_id) : 0;
                               return (
                                 <option key={m.id} value={m.id}>
-                                  {m.code} ({stock.toLocaleString()})
+                                  {line.hcb_type_id ? `${m.code} (${stock.toLocaleString()})` : m.code}
                                 </option>
                               );
                             })}
@@ -1344,9 +1355,13 @@ export function Dashboard() {
                     type="checkbox"
                     id="dashboard-dispatch-loaded-by-labour"
                     checked={dspLoadingStatus === "Loaded by Labour"}
-                    onChange={(e) =>
-                      setDspLoadingStatus(e.target.checked ? "Loaded by Labour" : "Not Loaded by Labour")
-                    }
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setDspLoadingStatus(checked ? "Loaded by Labour" : "Not Loaded by Labour");
+                      if (checked && !dspLoadedBy) {
+                        setDspLoadedBy(getLastLoadedBy({ sales, orders }));
+                      }
+                    }}
                     className="h-4 w-4 rounded cursor-pointer"
                   />
                   <label

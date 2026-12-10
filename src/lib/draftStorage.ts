@@ -7,8 +7,10 @@ export const FISEHA_DRAFTS_HYDRATED_EVENT = "fiseha-drafts-hydrated";
 export const KV_MIRROR_KEYS = [
   "fiseha_proforma_invoices_v1",
   "fiseha_official_letters_v1",
+  "fiseha_pumice_saved_vendors_v1",
   "fiseha_price_calculator_history",
   "fiseha_loaded_by_history_v1",
+  "fiseha_custom_shortcuts_v1",
 ] as const;
 
 export type DraftKey =

@@ -30,6 +30,12 @@ import {
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { compareByDate, sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
+import { notifyError } from "../../lib/notify";
+import {
+  computeMaterialPurchasePriceChanges,
+  getMaterialPurchaseLivePriceComparison,
+} from "../../lib/priceChange";
 
 interface SupplierSummary {
   supplier_name: string;
@@ -84,6 +90,7 @@ export function MaterialPurchaseView() {
   const [filterMachine, setFilterMachine] = useState<string>("all");
   const [filterPaymentStatus, setFilterPaymentStatus] = useState<string>("all");
   const [filterSupplier, setFilterSupplier] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   // Pay Single Purchase Balance Modal State
   const [payingPurchase, setPayingPurchase] = useState<MaterialPurchase | null>(null);
@@ -111,39 +118,37 @@ export function MaterialPurchaseView() {
   }, [ledgerSupplierName]);
 
   const [payAmountInput, setPayAmountInput] = useState<number | "">("");
-  const [payMethodInput, setPayMethodInput] = useState<"Cash" | "Transfer">("Transfer");
+  const [payMethodInput, setPayMethodInput] = useState<"Cash" | "Transfer" | "">("");
   const [payRefInput, setPayRefInput] = useState<string>("");
-
-  const defaultMachineId = machines[0]?.id || "m-1";
 
   const [formData, setFormData] = useState<{
     date: string;
     material_name: string;
-    cement_type: "OPC" | "PPC";
+    cement_type: "OPC" | "PPC" | "";
     machine_id: string;
     supplier_name: string;
     quantity: number;
-    unit: "Quintals" | "Bags" | "m³" | "Truck" | "Liters";
+    unit: "Quintals" | "Bags" | "m³" | "Truck" | "Liters" | "";
     unit_price: number;
     payment_status: "Paid" | "Partial" | "Credit";
     paid_amount: number;
-    payment_method: "Cash" | "Transfer";
+    payment_method: "Cash" | "Transfer" | "";
     unloaded_by_labour: boolean;
     reference_no: string;
     notes: string;
   }>(() =>
     initialPurchaseDraft?.data?.formData || {
       date: todayISO(),
-      material_name: "Cement",
+      material_name: "",
       cement_type: "OPC",
-      machine_id: defaultMachineId,
+      machine_id: "",
       supplier_name: "",
       quantity: "" as unknown as number,
-      unit: "Quintals",
+      unit: "",
       unit_price: "" as unknown as number,
       payment_status: "Paid",
       paid_amount: "" as unknown as number,
-      payment_method: "Transfer",
+      payment_method: "",
       unloaded_by_labour: true,
       reference_no: "",
       notes: "",
@@ -266,6 +271,35 @@ export function MaterialPurchaseView() {
     [materialPurchases]
   );
 
+  const priceChangeMap = useMemo(
+    () => computeMaterialPurchasePriceChanges(materialPurchases),
+    [materialPurchases]
+  );
+
+  const livePriceComparison = useMemo(
+    () =>
+      getMaterialPurchaseLivePriceComparison(
+        {
+          editingId: editingPurchaseId,
+          supplier_name: formData.supplier_name,
+          material_name: formData.material_name,
+          unit: formData.unit,
+          unit_price: formData.unit_price,
+          date: formData.date,
+        },
+        materialPurchases
+      ),
+    [
+      editingPurchaseId,
+      formData.supplier_name,
+      formData.material_name,
+      formData.unit,
+      formData.unit_price,
+      formData.date,
+      materialPurchases,
+    ]
+  );
+
   const formatSupplierQty = (sup: SupplierSummary) => {
     const entries = Object.entries(sup.qtyByUnit);
     if (entries.length === 0) return "0";
@@ -276,9 +310,19 @@ export function MaterialPurchaseView() {
     if (!ledgerSupplierName) return null;
     const cleanKey = normalizeEntityKey(ledgerSupplierName);
     const summary = supplierList.find((s) => normalizeEntityKey(s.supplier_name) === cleanKey);
-    const purchases = materialPurchases.filter((p) => normalizeEntityKey(p.supplier_name) === cleanKey);
+    const purchases = sortByDateOrder(
+      materialPurchases.filter((p) => normalizeEntityKey(p.supplier_name) === cleanKey),
+      (p) => p.date,
+      "desc",
+      (p) => p.created_at
+    );
     const unpaidPurchases = purchases.filter((p) => getPurchasePaymentInfo(p).balance > 0);
-    const recordedPayments = supplierPayments.filter((sp) => normalizeEntityKey(sp.supplier_name) === cleanKey);
+    const recordedPayments = sortByDateOrder(
+      supplierPayments.filter((sp) => normalizeEntityKey(sp.supplier_name) === cleanKey),
+      (sp) => sp.date,
+      "desc",
+      (sp) => sp.created_at
+    );
     return {
       summary,
       purchases,
@@ -306,16 +350,9 @@ export function MaterialPurchaseView() {
   };
 
   const handleMaterialChange = (name: string) => {
-    let unit: "Quintals" | "Bags" | "m³" | "Truck" | "Liters" = "Truck";
-    if (name === "Cement") {
-      unit = "Quintals";
-    } else if (name === "Chemical") {
-      unit = "Liters";
-    }
     setFormData((prev) => ({
       ...prev,
       material_name: name,
-      unit,
       unloaded_by_labour: name === "Cement" ? true : prev.unloaded_by_labour,
     }));
   };
@@ -325,16 +362,16 @@ export function MaterialPurchaseView() {
     setDraftRecovered(false);
     setFormData({
       date: todayISO(),
-      material_name: "Cement",
+      material_name: "",
       cement_type: "OPC",
-      machine_id: machines[0]?.id || "m-1",
+      machine_id: "",
       supplier_name: "",
       quantity: "" as unknown as number,
-      unit: "Quintals",
+      unit: "",
       unit_price: "" as unknown as number,
       payment_status: "Paid",
       paid_amount: "" as unknown as number,
-      payment_method: "Transfer",
+      payment_method: "",
       unloaded_by_labour: true,
       reference_no: "",
       notes: "",
@@ -392,6 +429,22 @@ export function MaterialPurchaseView() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.material_name) {
+      notifyError("Please select a Material Type.");
+      return;
+    }
+    if (!formData.machine_id) {
+      notifyError("Please select a Target Machine Stock.");
+      return;
+    }
+    if (!formData.unit) {
+      notifyError("Please select a Unit.");
+      return;
+    }
+    if (formData.payment_status !== "Credit" && !formData.payment_method) {
+      notifyError("Please select a Payment Method.");
+      return;
+    }
     const canonicalSupplier = canonicalizeEntityName(
       formData.supplier_name,
       supplierList.map((s) => s.supplier_name)
@@ -401,8 +454,8 @@ export function MaterialPurchaseView() {
     const payload = {
       date: formData.date,
       material_name: formData.material_name,
-      cement_type: formData.material_name === "Cement" ? formData.cement_type : undefined,
-      machine_id: formData.machine_id || machines[0]?.id || "m-1",
+      cement_type: formData.material_name === "Cement" ? (formData.cement_type || "OPC") : undefined,
+      machine_id: formData.machine_id,
       supplier_name: canonicalSupplier,
       quantity: Number(formData.quantity),
       unit: formData.unit,
@@ -410,7 +463,7 @@ export function MaterialPurchaseView() {
       total_price: liveTotal,
       payment_status: formData.payment_status,
       paid_amount: livePaidAmount,
-      payment_method: formData.payment_method,
+      payment_method: (formData.payment_method || "Transfer") as "Cash" | "Transfer",
       unloaded_by_labour: formData.material_name === "Cement" ? formData.unloaded_by_labour : false,
       reference_no: formData.reference_no,
       notes: formData.notes,
@@ -428,7 +481,7 @@ export function MaterialPurchaseView() {
     setPayingSupplier(null);
     setPayingPurchase(mp);
     setPayAmountInput("");
-    setPayMethodInput("Transfer");
+    setPayMethodInput("");
     setPayRefInput("");
   };
 
@@ -436,13 +489,17 @@ export function MaterialPurchaseView() {
     setPayingPurchase(null);
     setPayingSupplier(sup);
     setPayAmountInput("");
-    setPayMethodInput("Transfer");
+    setPayMethodInput("");
     setPayRefInput("");
   };
 
   const handlePaySubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payAmountInput || Number(payAmountInput) <= 0) return;
+    if (!payMethodInput) {
+      notifyError("Please select a Payment Method.");
+      return;
+    }
     if (payingPurchase) {
       const ok = payMaterialPurchase(
         payingPurchase.id,
@@ -467,38 +524,40 @@ export function MaterialPurchaseView() {
   };
 
   const filtered = useMemo(() => {
-    return materialPurchases.filter((mp) => {
-      const payInfo = getPurchasePaymentInfo(mp);
+    return materialPurchases
+      .filter((mp) => {
+        const payInfo = getPurchasePaymentInfo(mp);
 
-      // Page 2 filters to Credit & Partial purchases (unless user filtered a specific supplier)
-      if (activePurchasePage === "page2" && filterSupplier === "all") {
-        if (payInfo.status === "Paid" && payInfo.balance <= 0) return false;
-      }
+        // Page 2 filters to Credit & Partial purchases (unless user filtered a specific supplier)
+        if (activePurchasePage === "page2" && filterSupplier === "all") {
+          if (payInfo.status === "Paid" && payInfo.balance <= 0) return false;
+        }
 
-      if (filterSupplier !== "all" && normalizeEntityKey(mp.supplier_name) !== normalizeEntityKey(filterSupplier)) {
-        return false;
-      }
+        if (filterSupplier !== "all" && normalizeEntityKey(mp.supplier_name) !== normalizeEntityKey(filterSupplier)) {
+          return false;
+        }
 
-      if (filterPaymentStatus !== "all" && payInfo.status !== filterPaymentStatus) {
-        return false;
-      }
+        if (filterPaymentStatus !== "all" && payInfo.status !== filterPaymentStatus) {
+          return false;
+        }
 
-      if (filterMat !== "all" && mp.material_name !== filterMat) return false;
-      if (filterMachine !== "all") {
-        const validMachineIds = machines.map((m) => m.id);
-        const mpLoc = mp.machine_id && validMachineIds.includes(mp.machine_id) ? mp.machine_id : (machines[0]?.id || "m-1");
-        if (mpLoc !== filterMachine) return false;
-      }
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const mMat = mp.material_name.toLowerCase().includes(q);
-        const mSup = mp.supplier_name.toLowerCase().includes(q);
-        const mDate = mp.date.includes(q);
-        if (!mMat && !mSup && !mDate) return false;
-      }
-      return true;
-    });
-  }, [materialPurchases, activePurchasePage, filterSupplier, filterPaymentStatus, filterMat, filterMachine, search, machines]);
+        if (filterMat !== "all" && mp.material_name !== filterMat) return false;
+        if (filterMachine !== "all") {
+          const validMachineIds = machines.map((m) => m.id);
+          const mpLoc = mp.machine_id && validMachineIds.includes(mp.machine_id) ? mp.machine_id : (machines[0]?.id || "m-1");
+          if (mpLoc !== filterMachine) return false;
+        }
+        if (search.trim()) {
+          const q = search.toLowerCase();
+          const mMat = mp.material_name.toLowerCase().includes(q);
+          const mSup = mp.supplier_name.toLowerCase().includes(q);
+          const mDate = mp.date.includes(q);
+          if (!mMat && !mSup && !mDate) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at));
+  }, [materialPurchases, activePurchasePage, filterSupplier, filterPaymentStatus, filterMat, filterMachine, search, machines, dateSortOrder]);
 
   const totalPages = Math.max(2, Math.ceil(filtered.length / ITEMS_PER_PAGE));
   const currentPage = Math.min(listPageNumber, totalPages);
@@ -762,15 +821,15 @@ export function MaterialPurchaseView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-muted-foreground">Machine:</span>
+          <div className="flex items-center gap-1.5 w-full sm:w-auto">
+            <span className="text-xs font-semibold text-muted-foreground shrink-0">Machine:</span>
             <select
               value={filterMachine}
               onChange={(e) => {
                 setFilterMachine(e.target.value);
                 setListPageNumber(1);
               }}
-              className="fiseha-input h-9 text-xs w-32"
+              className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-32"
             >
               <option value="all">All Machines</option>
               {machines.map((m) => (
@@ -781,15 +840,15 @@ export function MaterialPurchaseView() {
             </select>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-muted-foreground">Payment:</span>
+          <div className="flex items-center gap-1.5 w-full sm:w-auto">
+            <span className="text-xs font-semibold text-muted-foreground shrink-0">Payment:</span>
             <select
               value={filterPaymentStatus}
               onChange={(e) => {
                 setFilterPaymentStatus(e.target.value);
                 setListPageNumber(1);
               }}
-              className="fiseha-input h-9 text-xs w-36"
+              className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-36"
             >
               <option value="all">All Statuses</option>
               <option value="Paid">Paid in Full</option>
@@ -798,20 +857,35 @@ export function MaterialPurchaseView() {
             </select>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-muted-foreground">Material:</span>
+          <div className="flex items-center gap-1.5 w-full sm:w-auto">
+            <span className="text-xs font-semibold text-muted-foreground shrink-0">Material:</span>
             <select
               value={filterMat}
               onChange={(e) => {
                 setFilterMat(e.target.value);
                 setListPageNumber(1);
               }}
-              className="fiseha-input h-9 text-xs w-36"
+              className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-36"
             >
               <option value="all">All Materials</option>
               {MATERIALS.map((m) => (
                 <option key={m} value={m}>{m}</option>
               ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5 w-full sm:w-auto">
+            <span className="text-xs font-semibold text-muted-foreground shrink-0">Date:</span>
+            <select
+              value={dateSortOrder}
+              onChange={(e) => {
+                setDateSortOrder(e.target.value as DateSortOrder);
+                setListPageNumber(1);
+              }}
+              className="fiseha-input h-10 sm:h-9 text-sm sm:text-xs w-full sm:w-36"
+            >
+              <option value="desc">Newest First</option>
+              <option value="asc">Oldest First</option>
             </select>
           </div>
         </div>
@@ -916,7 +990,27 @@ export function MaterialPurchaseView() {
                           {formatNumber(mp.quantity)} {mp.unit}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums text-muted-foreground">
-                          {formatCurrency(mp.unit_price)}
+                          <div>{formatCurrency(mp.unit_price)}</div>
+                          {priceChangeMap[mp.id] && (
+                            <span
+                              title={`Previous price from ${mp.supplier_name} (${formatDateWithDay(
+                                priceChangeMap[mp.id].previousDate
+                              )}): ${formatCurrency(priceChangeMap[mp.id].previousRawPrice)} / ${
+                                priceChangeMap[mp.id].previousRawUnit
+                              }`}
+                              className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums border ${
+                                priceChangeMap[mp.id].direction === "up"
+                                  ? "bg-rose-50 text-rose-700 border-rose-200"
+                                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              }`}
+                            >
+                              {priceChangeMap[mp.id].direction === "up" ? "↑" : "↓"}{" "}
+                              {priceChangeMap[mp.id].direction === "up" ? "+" : "-"}
+                              {formatCurrency(priceChangeMap[mp.id].absDelta)} (
+                              {priceChangeMap[mp.id].pctChange > 0 ? "+" : ""}
+                              {priceChangeMap[mp.id].pctChange}%)
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums font-black text-foreground">
                           {formatCurrency(mp.total_price)}
@@ -1098,6 +1192,22 @@ export function MaterialPurchaseView() {
                     <div className="fiseha-card p-2">
                       <p className="text-[9px] uppercase font-bold text-muted-foreground">Volume</p>
                       <p className="text-xs font-bold text-foreground tabular-nums">{mp.quantity} {mp.unit}</p>
+                      <p className="text-[10px] text-muted-foreground tabular-nums">
+                        @{formatCurrency(mp.unit_price)}
+                      </p>
+                      {priceChangeMap[mp.id] && (
+                        <span
+                          className={`inline-block mt-0.5 rounded px-1 py-0.5 text-[9px] font-bold tabular-nums border ${
+                            priceChangeMap[mp.id].direction === "up"
+                              ? "bg-rose-50 text-rose-700 border-rose-200"
+                              : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          }`}
+                        >
+                          {priceChangeMap[mp.id].direction === "up" ? "↑" : "↓"}{" "}
+                          {priceChangeMap[mp.id].pctChange > 0 ? "+" : ""}
+                          {priceChangeMap[mp.id].pctChange}%
+                        </span>
+                      )}
                     </div>
                     <div className="fiseha-card p-2">
                       <p className="text-[9px] uppercase font-bold text-muted-foreground">Total Cost</p>
@@ -1502,12 +1612,14 @@ export function MaterialPurchaseView() {
                   onChange={(d) => setFormData({ ...formData, date: d })}
                 />
                 <div>
-                  <label className="fiseha-label">Material Type</label>
+                  <label className="fiseha-label">Material Type *</label>
                   <select
+                    required
                     value={formData.material_name}
                     onChange={(e) => handleMaterialChange(e.target.value)}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Material --</option>
                     {MATERIALS.map((m) => (
                       <option key={m} value={m}>{m}</option>
                     ))}
@@ -1625,12 +1737,14 @@ export function MaterialPurchaseView() {
                   />
                 </div>
                 <div>
-                  <label className="fiseha-label">Unit</label>
+                  <label className="fiseha-label">Unit *</label>
                   <select
+                    required
                     value={formData.unit}
                     onChange={(e) => setFormData({ ...formData, unit: e.target.value as any })}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select Unit --</option>
                     <option value="Quintals">Quintals (100kg)</option>
                     <option value="Bags">Bags (50kg)</option>
                     <option value="Truck">Truckload</option>
@@ -1652,6 +1766,30 @@ export function MaterialPurchaseView() {
                   />
                 </div>
               </div>
+
+              {livePriceComparison && (
+                <div
+                  className={`px-3 py-2 rounded border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                    livePriceComparison.direction === "up"
+                      ? "bg-rose-50 border-rose-200 text-rose-800"
+                      : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  }`}
+                >
+                  <span>
+                    {livePriceComparison.direction === "up" ? "↑ Price Increase:" : "↓ Price Drop:"}{" "}
+                    <strong>
+                      {livePriceComparison.direction === "up" ? "+" : "-"}
+                      {formatCurrency(livePriceComparison.absDelta)}/{livePriceComparison.currentUnit} (
+                      {livePriceComparison.pctChange > 0 ? "+" : ""}
+                      {livePriceComparison.pctChange}%)
+                    </strong>
+                  </span>
+                  <span className="text-[11px] opacity-85">
+                    Last: {formatCurrency(livePriceComparison.previousRawPrice)}/{livePriceComparison.previousRawUnit} (
+                    {formatDateWithDay(livePriceComparison.previousDate)})
+                  </span>
+                </div>
+              )}
 
               {formData.material_name === "Cement" ? (
                 <div className="space-y-2">
@@ -1778,12 +1916,14 @@ export function MaterialPurchaseView() {
               {formData.payment_status !== "Credit" && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="fiseha-label">Payment Method</label>
+                    <label className="fiseha-label">Payment Method *</label>
                     <select
+                      required
                       value={formData.payment_method}
-                      onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Transfer" })}
+                      onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Transfer" | "" })}
                       className="fiseha-input font-bold"
                     >
+                      <option value="">-- Select Payment Method --</option>
                       <option value="Transfer">Bank Transfer</option>
                     </select>
                   </div>
@@ -1875,12 +2015,14 @@ export function MaterialPurchaseView() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="fiseha-label">Payment Method</label>
+                  <label className="fiseha-label">Payment Method *</label>
                   <select
+                    required
                     value={payMethodInput}
-                    onChange={(e) => setPayMethodInput(e.target.value as "Transfer")}
+                    onChange={(e) => setPayMethodInput(e.target.value as "Transfer" | "")}
                     className="fiseha-input font-bold"
                   >
+                    <option value="">-- Select Payment Method --</option>
                     <option value="Transfer">Bank Transfer</option>
                   </select>
                 </div>

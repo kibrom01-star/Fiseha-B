@@ -42,6 +42,7 @@ import {
   isoDate,
   getSaleNetRevenue,
   getNextSequentialCode,
+  getNextCustomerInvoiceNumber,
   normalizeEntityName,
   normalizeEntityKey,
   chooseBetterDisplayCase,
@@ -53,6 +54,8 @@ import { hydrateDraftsAndKvFromDesktop } from "../lib/draftStorage";
 import { recordLoadedByInput } from "../lib/loadedByHistory";
 import { computeUpdatedOrderTotals } from "../lib/orderEdit";
 import { getNextTripNumber, sortDispatchesAsc } from "../lib/tripOrder";
+import { getNextReceiptCode } from "../lib/receiptOrder";
+import { collectBackupExtras, restoreBackupExtras } from "../lib/backupExtras";
 
 interface DataContextType {
   // Config & Theme
@@ -90,8 +93,8 @@ interface DataContextType {
     s: Partial<Omit<SaleRecord, "id" | "created_at">>,
     paymentConfig?: { payment_status?: "full" | "partial" | "unpaid"; paid_amount?: number; payment_method?: "Cash" | "Transfer" }
   ) => boolean;
-  addPaymentToSale: (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string) => boolean;
-  recordCustomerAccountPayment: (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string) => boolean;
+  addPaymentToSale: (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string, note?: string) => boolean;
+  recordCustomerAccountPayment: (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string, refNo?: string) => boolean;
   deleteSale: (id: string) => boolean;
 
   // Customer Orders, Price Setting & Quotations
@@ -620,9 +623,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
     // Initial payments for sales
     const initialPayments: CustomerPayment[] = [
-      { id: "pay-1", sale_id: "sale-1", amount: 30000, method: "Transfer", reference_number: "RCPT-001", date: yesterday, note: "Initial advance transfer", created_at: yesterday },
-      { id: "pay-2", sale_id: "sale-2", amount: 25200, method: "Cash", reference_number: "RCPT-002", date: today, note: "Fully settled on yard pickup", created_at: today },
-      { id: "pay-3", sale_id: "sale-3", amount: 15000, method: "Transfer", reference_number: "RCPT-003", date: today, note: "55% advance transfer", created_at: today },
+      { id: "pay-1", sale_id: "sale-1", amount: 30000, method: "Transfer", reference_number: "REC-001", date: yesterday, note: "Initial advance transfer", created_at: yesterday },
+      { id: "pay-2", sale_id: "sale-2", amount: 25200, method: "Cash", reference_number: "REC-002", date: today, note: "Fully settled on yard pickup", created_at: today },
+      { id: "pay-3", sale_id: "sale-3", amount: 15000, method: "Transfer", reference_number: "REC-003", date: today, note: "55% advance transfer", created_at: today },
     ];
 
     // Initial expenses
@@ -870,13 +873,18 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     if (Array.isArray(parsed.machines) && parsed.machines.length > 0) setMachines(parsed.machines);
     if (Array.isArray(parsed.hcbTypes) && parsed.hcbTypes.length > 0) {
       const defaultMap = new Map(DEFAULT_HCB_TYPES.map((d) => [d.id, d]));
-      const filtered = (parsed.hcbTypes as HcbType[])
+      const filtered: HcbType[] = (parsed.hcbTypes as HcbType[])
         .filter((t) => t.id !== "hcb-hourdis-24")
         .map((t) => {
           const def = defaultMap.get(t.id);
           const normalizedDesc = normalizeLegacyHcbDescription(t.code, t.description);
           const finalDesc = normalizedDesc || def?.description || t.description;
-          return finalDesc !== t.description ? { ...t, description: finalDesc } : t;
+          const panelsPerBag = t.panels_per_cement_bag ?? def?.panels_per_cement_bag ?? 15;
+          return {
+            ...t,
+            description: finalDesc,
+            panels_per_cement_bag: panelsPerBag,
+          };
         });
       const ids = new Set(filtered.map((t) => t.id));
       DEFAULT_HCB_TYPES.forEach((def) => {
@@ -1908,23 +1916,29 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const createProduction = useCallback(
     (input: Omit<ProductionRecord, "id" | "created_at" | "total_panels" | "total_blocks" | "good_blocks">): boolean => {
       const cementUsed = Number(input.cement_bags_used) || 0;
-      if (cementUsed <= 0) {
-        notifyError("Cement bags used must be greater than 0.");
+      if (cementUsed < 0) {
+        notifyError("Cement bags used cannot be negative.");
         return false;
       }
-      const machineCementAvail = getCementStock(input.machine_id);
-      if (cementUsed > machineCementAvail && cementUsed > cementStockBags) {
-        notifyError(
-          `Insufficient cement stock! Available on ${input.machine_id === "m-2" ? "M2" : "M1"}: ${machineCementAvail} bags (Total Yard: ${cementStockBags} bags).`
-        );
-        return false;
+      if (cementUsed > 0) {
+        const machineCementAvail = getCementStock(input.machine_id);
+        if (cementUsed > machineCementAvail && cementUsed > cementStockBags) {
+          notifyError(
+            `Insufficient cement stock! Available on ${input.machine_id === "m-2" ? "M2" : "M1"}: ${machineCementAvail} bags (Total Yard: ${cementStockBags} bags).`
+          );
+          return false;
+        }
       }
 
-      const totalPanels = Math.round(cementUsed * (Number(input.panels_per_cement_bag) || 0));
+      const totalPanels = cementUsed > 0 ? Math.round(cementUsed * (Number(input.panels_per_cement_bag) || 0)) : 0;
       const blocksPerPanel = Number(input.blocks_per_panel) || 4;
-      const totalBlocks = totalPanels * blocksPerPanel;
+      const totalBlocks = cementUsed > 0 ? totalPanels * blocksPerPanel : (Number(input.broken_blocks) || 0);
       const broken = Number(input.broken_blocks) || 0;
-      if (broken > totalBlocks) {
+      if (cementUsed === 0 && broken <= 0) {
+        notifyError("Please enter valid broken blocks quantity.");
+        return false;
+      }
+      if (cementUsed > 0 && broken > totalBlocks) {
         notifyError(`Broken blocks (${broken}) cannot exceed total blocks produced (${totalBlocks}).`);
         return false;
       }
@@ -1941,8 +1955,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         created_at: new Date().toISOString(),
       };
 
-      // 1. Add Cement deduction transaction for the selected machine (M1 / M2)
-      const cementTx: CementTransaction = {
+      // 1. Add Cement deduction transaction if cement was used
+      const cementTx: CementTransaction | null = cementUsed > 0 ? {
         id: "ctx-" + Math.random().toString(36).substring(2, 9),
         date: input.date,
         machine_id: input.machine_id || "m-1",
@@ -1951,10 +1965,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         ref_id: id,
         notes: `Production of ${goodBlocks} blocks (${input.machine_id === "m-2" ? "M2" : "M1"})`,
         created_at: new Date().toISOString(),
-      };
+      } : null;
 
-      // 2. Add HCB stock addition transaction
-      const hcbTx: HcbStockTransaction = {
+      // 2. Add HCB stock addition transaction if good blocks produced
+      const hcbTx: HcbStockTransaction | null = goodBlocks > 0 ? {
         id: "htx-" + Math.random().toString(36).substring(2, 9),
         date: input.date,
         machine_id: input.machine_id,
@@ -1964,18 +1978,22 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         ref_id: id,
         notes: `Produced ${goodBlocks} good blocks`,
         created_at: new Date().toISOString(),
-      };
+      } : null;
 
       setProductions((prev) => [newRecord, ...prev]);
-      setCementTransactions((prev) => [cementTx, ...prev]);
-      setHcbTransactions((prev) => [hcbTx, ...prev]);
+      if (cementTx) {
+        setCementTransactions((prev) => [cementTx, ...prev]);
+      }
+      if (hcbTx) {
+        setHcbTransactions((prev) => [hcbTx, ...prev]);
+      }
 
       addAuditLog(
         "Create Production",
         "Production",
-        `Produced ${goodBlocks} blocks on machine ${input.machine_id} using ${cementUsed} cement bags`
+        cementUsed > 0 ? `Produced ${goodBlocks} blocks on machine ${input.machine_id} using ${cementUsed} cement bags` : `Logged ${broken} broken blocks for HCB type ${input.hcb_type_id}`
       );
-      notifySuccess(`Production recorded! Added ${goodBlocks.toLocaleString()} blocks to stock.`);
+      notifySuccess(cementUsed > 0 ? `Production recorded! Added ${goodBlocks.toLocaleString()} blocks to stock.` : `Logged ${broken.toLocaleString()} broken blocks.`);
       return true;
     },
     [cementStockBags, getCementStock, addAuditLog]
@@ -2284,8 +2302,17 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      const resolvedInvoiceNo =
+        (input.invoice_no || "").trim() ||
+        getNextCustomerInvoiceNumber(
+          sales.map((s) => s.invoice_no),
+          canonicalCustomerName || input.customer_name,
+          3
+        );
+
       const newSale: SaleRecord = {
         ...input,
+        invoice_no: resolvedInvoiceNo,
         fs_no: input.fs_no?.trim() || undefined,
         customer_id: finalCustomerId,
         customer_name: canonicalCustomerName,
@@ -2314,7 +2341,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           type: "Sale",
           quantity: -it.quantity,
           ref_id: id,
-          notes: `Sale ${input.invoice_no} (${hcbCode}) to ${canonicalCustomerName}`,
+          notes: `Sale ${resolvedInvoiceNo} (${hcbCode}) to ${canonicalCustomerName}`,
           created_at: nowIso,
         };
       });
@@ -2327,7 +2354,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           sale_id: id,
           amount: Math.min(initPay, totalPrice),
           method: paymentMethod,
-          reference_number: input.invoice_no + "-PAY1",
+          reference_number: resolvedInvoiceNo + "-PAY1",
           date: input.date,
           note: "Initial payment on sale confirmation",
           created_at: nowIso,
@@ -2344,16 +2371,16 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       addAuditLog(
         "Create Sale",
         "Sales",
-        `Created invoice ${input.invoice_no}: ${qty} blocks (${resolvedItems.length} type${resolvedItems.length > 1 ? "s" : ""}) = ${totalPrice} ETB for ${canonicalCustomerName}`
+        `Created invoice ${resolvedInvoiceNo}: ${qty} blocks (${resolvedItems.length} type${resolvedItems.length > 1 ? "s" : ""}) = ${totalPrice} ETB for ${canonicalCustomerName}`
       );
       notifySuccess(`Sale saved! Stock reduced by ${qty.toLocaleString()} blocks & invoice generated.`);
       return true;
     },
-    [getHcbStock, hcbTypes, customers, addAuditLog]
+    [sales, getHcbStock, hcbTypes, customers, addAuditLog]
   );
 
   const addPaymentToSale = useCallback(
-    (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string): boolean => {
+    (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string, note?: string): boolean => {
       const sale = sales.find((s) => s.id === saleId);
       if (!sale) return false;
       const numAmount = Number(amount) || 0;
@@ -2368,27 +2395,28 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
 
+      const nextReceiptNo = (refNo || "").trim() || getNextReceiptCode(payments);
       const payment: CustomerPayment = {
         id: "pay-" + Math.random().toString(36).substring(2, 9),
         sale_id: saleId,
         amount: numAmount,
         method,
-        reference_number: refNo || `REC-${Math.floor(1000 + Math.random() * 9000)}`,
+        reference_number: nextReceiptNo,
         date: date || todayISO(),
-        note: `Payment for ${sale.invoice_no}`,
+        note: (note || "").trim() || `Payment for ${sale.invoice_no}`,
         created_at: new Date().toISOString(),
       };
 
       setPayments((prev) => [payment, ...prev]);
-      addAuditLog("Record Payment", "Sales", `Received ${numAmount} ETB (${method}) for invoice ${sale.invoice_no}`);
-      notifySuccess(`Payment of ETB ${numAmount.toLocaleString()} recorded successfully.`);
+      addAuditLog("Record Payment", "Sales", `Received ${numAmount} ETB (${method}) [${nextReceiptNo}] for invoice ${sale.invoice_no}`);
+      notifySuccess(`Payment of ETB ${numAmount.toLocaleString()} (${nextReceiptNo}) recorded successfully.`);
       return true;
     },
-    [sales, getSalePaymentSummary, addAuditLog]
+    [sales, payments, getSalePaymentSummary, addAuditLog]
   );
 
   const recordCustomerAccountPayment = useCallback(
-    (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string): boolean => {
+    (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string, refNo?: string): boolean => {
       const numAmount = Number(amount) || 0;
       if (numAmount <= 0) {
         notifyError("Payment amount must be greater than zero.");
@@ -2404,13 +2432,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         .sort((a, b) => a.date.localeCompare(b.date));
 
       const paymentDate = date || todayISO();
-      const baseRef = `CUST-PAY-${Math.floor(1000 + Math.random() * 9000)}`;
+      const baseRef = (refNo || "").trim() || getNextReceiptCode(payments);
 
       if (customerSales.length === 0) {
         const dummySaleId = "sale-adv-" + Math.random().toString(36).substring(2, 9);
         const dummySale: SaleRecord = {
           id: dummySaleId,
-          invoice_no: `DEP-${Math.floor(1000 + Math.random() * 9000)}`,
+          invoice_no: getNextSequentialCode(sales.map((s) => s.invoice_no), "DEP", 3),
           date: paymentDate,
           customer_id: customerId,
           customer_name: cust?.name || "Customer",
@@ -3297,7 +3325,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       const currentDispatches = order.dispatches || [];
       const tripNumber = getNextTripNumber(currentDispatches);
-      const tripInvoiceNo = getNextSequentialCode(sales.map((s) => s.invoice_no), "INV", 3);
+      const tripInvoiceNo = getNextCustomerInvoiceNumber(
+        sales.map((s) => s.invoice_no),
+        order.customer_name,
+        3
+      );
       const tripSaleId = "sale-dsp-" + Math.random().toString(36).substring(2, 9);
       const nowIso = new Date().toISOString();
 
@@ -3412,7 +3444,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           sale_id: tripSaleId,
           amount: tripPaidAmount,
           method: dispatchData.payment_method || order.payment_method || "Cash",
-          reference_number: getNextSequentialCode(payments.map((p) => p.reference_no || p.reference_number), "RCPT", 3),
+          reference_number: getNextReceiptCode(payments),
           date: dispatchData.date,
           note: `Payment for Order ${order.order_number} Trip #${tripNumber}`,
           created_at: nowIso,
@@ -5535,8 +5567,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
   // BACKUP & RESTORE
   const backupData = useCallback((): string => {
+    const extras = collectBackupExtras();
     const bundle = {
-      version: "1.0",
+      version: "1.1",
       timestamp: new Date().toISOString(),
       company,
       machines,
@@ -5556,6 +5589,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       labourRates,
       labourPayments,
       auditLogs,
+      extras,
     };
     return JSON.stringify(bundle, null, 2);
   }, [
@@ -5601,6 +5635,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       if (bundle.labourRates) setLabourRates(bundle.labourRates);
       if (bundle.labourPayments) setLabourPayments(bundle.labourPayments);
       if (bundle.auditLogs) setAuditLogs(bundle.auditLogs);
+      const restoredExtras = restoreBackupExtras(bundle as Record<string, unknown>);
+      if (restoredExtras.hcbValuationRates) {
+        setHcbValuationRates(restoredExtras.hcbValuationRates as Record<string, number>);
+      }
       notifySuccess("Database restored successfully from backup.");
       return true;
     } catch (e: unknown) {

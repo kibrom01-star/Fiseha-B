@@ -7,6 +7,7 @@ import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import { formatNumber, formatDate, formatCurrency, todayISO } from "../../lib/format";
 import { normalizeLegacyHcbDescription } from "../../lib/constants";
 import type { HcbStockTransaction } from "../../types";
+import { sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
 
 export function HcbStockView() {
   const {
@@ -30,12 +31,14 @@ export function HcbStockView() {
   const [selectedType, setSelectedType] = useState<string>("all");
   const [movementFilter, setMovementFilter] = useState<"all" | "Production" | "Sale" | "Opening Stock">("all");
   const [search, setSearch] = useState("");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   // Add HCB Type Modal State
   const [isHcbTypeModalOpen, setIsHcbTypeModalOpen] = useState(false);
   const [newTypeCode, setNewTypeCode] = useState("");
   const [newTypeName, setNewTypeName] = useState("");
   const [newBlocksPerPanel, setNewBlocksPerPanel] = useState("4");
+  const [newPanelsPerBag, setNewPanelsPerBag] = useState("15");
   const [newDefaultPrice, setNewDefaultPrice] = useState("30");
   const [newDescription, setNewDescription] = useState("");
 
@@ -44,6 +47,7 @@ export function HcbStockView() {
   const [editTypeCode, setEditTypeCode] = useState("");
   const [editTypeName, setEditTypeName] = useState("");
   const [editBlocksPerPanel, setEditBlocksPerPanel] = useState("4");
+  const [editPanelsPerBag, setEditPanelsPerBag] = useState("15");
   const [editDefaultPrice, setEditDefaultPrice] = useState("30");
   const [editDescription, setEditDescription] = useState("");
   const [typeToDeleteId, setTypeToDeleteId] = useState<string | null>(null);
@@ -53,6 +57,7 @@ export function HcbStockView() {
     setEditTypeCode(t.code);
     setEditTypeName(t.name);
     setEditBlocksPerPanel(String(t.blocks_per_panel || 4));
+    setEditPanelsPerBag(String(t.panels_per_cement_bag ?? 15));
     setEditDefaultPrice(String(t.default_price || 30));
     setEditDescription(normalizeLegacyHcbDescription(t.code, t.description));
   };
@@ -66,6 +71,7 @@ export function HcbStockView() {
       code: editTypeCode.trim().toUpperCase(),
       name: editTypeName.trim(),
       blocks_per_panel: Math.max(1, Number(editBlocksPerPanel) || 1),
+      panels_per_cement_bag: Math.max(1, Number(editPanelsPerBag) || 1),
       default_price: Math.max(0, Number(editDefaultPrice) || 0),
       description: editDescription.trim() || undefined,
     });
@@ -84,8 +90,8 @@ export function HcbStockView() {
 
   // Pre-stock Modal State
   const [isPreStockModalOpen, setIsPreStockModalOpen] = useState(false);
-  const [preMachineId, setPreMachineId] = useState<string>(machines[0]?.id || "m-1");
-  const [preTypeId, setPreTypeId] = useState<string>(hcbTypes[0]?.id || "hcb-20");
+  const [preMachineId, setPreMachineId] = useState<string>("");
+  const [preTypeId, setPreTypeId] = useState<string>("");
   const [preQuantity, setPreQuantity] = useState<string>("");
   const [preDate, setPreDate] = useState<string>(todayISO());
   const [preNotes, setPreNotes] = useState<string>("Previous stock left over / Opening balance");
@@ -99,7 +105,11 @@ export function HcbStockView() {
   }, [hcbTypes, getHcbStock]);
 
   const preStockTxs = useMemo(() => {
-    return hcbTransactions.filter((tx: HcbStockTransaction) => tx.type === "Opening Stock");
+    return sortByDateOrder(
+      hcbTransactions.filter((tx: HcbStockTransaction) => tx.type === "Opening Stock"),
+      (tx) => tx.date,
+      "desc"
+    );
   }, [hcbTransactions]);
 
   const totalPreStockBlocks = useMemo(() => {
@@ -108,7 +118,7 @@ export function HcbStockView() {
 
   // Filtered transactions for the ledger
   const filteredTxs = useMemo(() => {
-    return hcbTransactions.filter((tx: HcbStockTransaction) => {
+    const matching = hcbTransactions.filter((tx: HcbStockTransaction) => {
       if (selectedMachine !== "all" && tx.machine_id !== selectedMachine) return false;
       if (selectedType !== "all" && tx.hcb_type_id !== selectedType) return false;
       if (movementFilter !== "all" && tx.type !== movementFilter) return false;
@@ -124,10 +134,12 @@ export function HcbStockView() {
       }
       return true;
     });
-  }, [hcbTransactions, selectedMachine, selectedType, movementFilter, search, machines, hcbTypes]);
+    return sortByDateOrder(matching, (tx) => tx.date, dateSortOrder);
+  }, [hcbTransactions, selectedMachine, selectedType, movementFilter, search, machines, hcbTypes, dateSortOrder]);
 
   const handleCreatePreStock = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!preMachineId || !preTypeId) return;
     const qty = parseInt(preQuantity, 10);
     if (!qty || qty <= 0) return;
 
@@ -140,6 +152,8 @@ export function HcbStockView() {
     });
 
     if (ok) {
+      setPreMachineId("");
+      setPreTypeId("");
       setPreQuantity("");
       setPreNotes("Previous stock left over / Opening balance");
       // Keep modal open so user can input another type or view updated list
@@ -160,12 +174,14 @@ export function HcbStockView() {
       code: newTypeCode.trim().toUpperCase(),
       name: newTypeName.trim(),
       blocks_per_panel: Number(newBlocksPerPanel) || 4,
+      panels_per_cement_bag: Math.max(1, Number(newPanelsPerBag) || 15),
       default_price: Number(newDefaultPrice) || 30,
       description: newDescription.trim() || undefined,
     });
     setNewTypeCode("");
     setNewTypeName("");
     setNewBlocksPerPanel("4");
+    setNewPanelsPerBag("15");
     setNewDefaultPrice("30");
     setNewDescription("");
     setIsHcbTypeModalOpen(false);
@@ -187,7 +203,10 @@ export function HcbStockView() {
             + Add Block Type
           </Button>
           <Button
-            onClick={() => setIsPreStockModalOpen(true)}
+            onClick={() => {
+              setPreTypeId("");
+              setIsPreStockModalOpen(true);
+            }}
             className="cursor-pointer font-bold text-xs"
           >
             + Input Pre-Stock Left Over
@@ -233,7 +252,10 @@ export function HcbStockView() {
             </span>
             <button
               type="button"
-              onClick={() => setIsPreStockModalOpen(true)}
+              onClick={() => {
+                setPreTypeId("");
+                setIsPreStockModalOpen(true);
+              }}
               className="text-xs font-bold text-purple-700 underline hover:text-purple-800 cursor-pointer"
             >
               Manage leftovers
@@ -278,7 +300,7 @@ export function HcbStockView() {
                     </div>
                     <h4 className="font-bold text-foreground text-sm mt-1">{t.name}</h4>
                     <span className="text-[10px] text-muted-foreground font-semibold">
-                      {t.blocks_per_panel} blk / panel
+                      {t.blocks_per_panel} blk / panel · {t.panels_per_cement_bag ?? 15} pnl / bag
                     </span>
                   </div>
                   <div className="text-right">
@@ -400,6 +422,15 @@ export function HcbStockView() {
                 {t.code}
               </option>
             ))}
+          </select>
+
+          <select
+            value={dateSortOrder}
+            onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+            className="fiseha-input h-9 text-xs w-full sm:w-36"
+          >
+            <option value="desc">Newest First</option>
+            <option value="asc">Oldest First</option>
           </select>
         </div>
       </div>
@@ -539,6 +570,7 @@ export function HcbStockView() {
                     className="fiseha-input h-9 text-xs"
                     required
                   >
+                    <option value="">-- Select Machine --</option>
                     {machines.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.code} - {m.name}
@@ -557,6 +589,7 @@ export function HcbStockView() {
                     className="fiseha-input h-9 text-xs"
                     required
                   >
+                    <option value="">-- Select HCB Type --</option>
                     {hcbTypes.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.code} ({t.name})
@@ -741,6 +774,22 @@ export function HcbStockView() {
 
                 <div>
                   <label className="block text-xs font-bold text-foreground mb-1">
+                    Panels Per Bag (Cement) <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    placeholder="e.g. 15"
+                    value={newPanelsPerBag}
+                    onChange={(e) => setNewPanelsPerBag(e.target.value)}
+                    className="fiseha-input h-9 text-xs font-bold"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-foreground mb-1">
                     Default Price (Br / pc) <span className="text-red-500">*</span>
                   </label>
                   <input
@@ -858,6 +907,22 @@ export function HcbStockView() {
                 </div>
 
                 <div>
+                  <label className="block text-xs font-bold text-foreground mb-1">
+                    Panels Per Bag (Cement) <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="1"
+                    placeholder="e.g. 15"
+                    value={editPanelsPerBag}
+                    onChange={(e) => setEditPanelsPerBag(e.target.value)}
+                    className="fiseha-input h-9 text-xs font-bold"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-foreground mb-1">
                     Default Price (Br / pc) <span className="text-red-500">*</span>
                   </label>

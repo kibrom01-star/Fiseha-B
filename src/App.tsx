@@ -10,14 +10,14 @@ import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { Dashboard } from "./components/dashboard/Dashboard";
 
 // Resilient lazy-load helper that retries dynamic imports if network or server restarted
-function lazyWithRetry<T extends React.ComponentType<any>>(
+function lazyWithRetry<P = Record<string, never>>(
   factory: () => Promise<any>,
   exportName?: string
-) {
-  return React.lazy(async () => {
+): React.LazyExoticComponent<React.ComponentType<P>> {
+  return React.lazy<React.ComponentType<P>>(async () => {
     try {
       const module = await factory();
-      const comp = exportName ? module[exportName] : module.default || module;
+      const comp = (exportName ? module[exportName] : module.default || module) as React.ComponentType<P>;
       return { default: comp };
     } catch (err: any) {
       console.warn("Retrying dynamic module load...", err);
@@ -131,6 +131,10 @@ function AppContent() {
                     <Route path="/labour-rates" element={<LabourPayrollView />} />
                     <Route path="/labour-payment" element={<LabourPayrollView />} />
                     <Route path="/reports" element={<FinancialSummaryView />} />
+                    <Route path="/weekly-report" element={<Navigate to="/reports?period=weekly" replace />} />
+                    <Route path="/monthly-report" element={<Navigate to="/reports?period=monthly" replace />} />
+                    <Route path="/term-report" element={<Navigate to="/reports?period=term" replace />} />
+                    <Route path="/yearly-report" element={<Navigate to="/reports?period=yearly" replace />} />
                     <Route path="/price-calculator" element={<PriceCalculatorView />} />
                     <Route path="/settings" element={<SettingsView />} />
                     <Route path="*" element={<Navigate to="/dashboard" replace />} />

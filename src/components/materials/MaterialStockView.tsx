@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import { useData } from "../../context/DataContext";
 import { PageHeader } from "../common/PageHeader";
 import { Badge } from "../common/Badge";
@@ -6,6 +6,7 @@ import { Button } from "../common/Button";
 import { bagsToQuintal } from "../../lib/constants";
 import { formatNumber, formatDate, todayISO } from "../../lib/format";
 import type { CementTransaction } from "../../types";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function MaterialStockView() {
   const {
@@ -21,16 +22,18 @@ export function MaterialStockView() {
   } = useData();
   const [filterType, setFilterType] = useState<string>("all");
   const [filterLocation, setFilterLocation] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   // Pre-stock Modal State
   const [preStockModalOpen, setPreStockModalOpen] = useState(false);
   const [preStockBags, setPreStockBags] = useState<number | "">("");
-  const [preStockMachineId, setPreStockMachineId] = useState(machines[0]?.id || "m-1");
+  const [preStockMachineId, setPreStockMachineId] = useState("");
   const [preStockDate, setPreStockDate] = useState(todayISO());
   const [preStockNotes, setPreStockNotes] = useState("");
 
   const handlePreStockSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!preStockMachineId) return;
     const qty = Number(preStockBags);
     if (!qty || qty <= 0) return;
     const ok = addCementPreStock({
@@ -42,6 +45,7 @@ export function MaterialStockView() {
     if (ok) {
       setPreStockModalOpen(false);
       setPreStockBags("");
+      setPreStockMachineId("");
       setPreStockNotes("");
     }
   };
@@ -59,14 +63,18 @@ export function MaterialStockView() {
     return machines[0]?.code || "M1";
   };
 
-  const filteredTxs = cementTransactions.filter((tx: CementTransaction) => {
-    if (filterType !== "all" && tx.type !== filterType) return false;
-    if (filterLocation !== "all") {
-      const txLoc = tx.machine_id && validMachineIds.includes(tx.machine_id) ? tx.machine_id : fallbackMachineId;
-      if (txLoc !== filterLocation) return false;
-    }
-    return true;
-  });
+  const filteredTxs = useMemo(() => {
+    return cementTransactions
+      .filter((tx: CementTransaction) => {
+        if (filterType !== "all" && tx.type !== filterType) return false;
+        if (filterLocation !== "all") {
+          const txLoc = tx.machine_id && validMachineIds.includes(tx.machine_id) ? tx.machine_id : fallbackMachineId;
+          if (txLoc !== filterLocation) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder));
+  }, [cementTransactions, filterType, filterLocation, validMachineIds, fallbackMachineId, dateSortOrder]);
 
   const pumiceTrucks = pumicePurchases.reduce(
     (acc, p) => acc + (Number(p.quantity_trucks) || 0),
@@ -244,11 +252,11 @@ export function MaterialStockView() {
           <div>
             <h3 className="text-sm font-black text-foreground">Cement Stock Ledger (In / Out)</h3>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <select
               value={filterLocation}
               onChange={(e) => setFilterLocation(e.target.value)}
-              className="fiseha-input h-8 text-xs w-36 py-1"
+              className="fiseha-input h-10 sm:h-8 text-sm sm:text-xs w-full sm:w-36 py-1"
             >
               <option value="all">All Machines</option>
               {machines.map((m) => (
@@ -260,12 +268,20 @@ export function MaterialStockView() {
             <select
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
-              className="fiseha-input h-8 text-xs w-44 py-1"
+              className="fiseha-input h-10 sm:h-8 text-sm sm:text-xs w-full sm:w-44 py-1"
             >
               <option value="all">All Movements</option>
               <option value="Purchase">Purchases (+In)</option>
               <option value="Production Usage">Production (-Out)</option>
               <option value="Other Usage">Other Usage (-Out)</option>
+            </select>
+            <select
+              value={dateSortOrder}
+              onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+              className="fiseha-input h-10 sm:h-8 text-sm sm:text-xs w-full sm:w-36 py-1"
+            >
+              <option value="desc">Newest First</option>
+              <option value="asc">Oldest First</option>
             </select>
           </div>
         </div>
@@ -361,12 +377,14 @@ export function MaterialStockView() {
               </div>
 
               <div>
-                <label className="fiseha-label">Machine Location</label>
+                <label className="fiseha-label">Machine Location *</label>
                 <select
+                  required
                   value={preStockMachineId}
                   onChange={(e) => setPreStockMachineId(e.target.value)}
                   className="fiseha-input font-bold"
                 >
+                  <option value="">-- Select Machine --</option>
                   {machines.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.code} - {m.name}

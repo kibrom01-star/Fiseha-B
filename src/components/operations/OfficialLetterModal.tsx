@@ -1,16 +1,21 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useData } from "../../context/DataContext";
-import type { LetterFontSize, OfficialLetter } from "../../types";
+import type { LetterFontSize, LetterLanguage, OfficialLetter } from "../../types";
 import { getCompanyPrintDetails } from "../../lib/constants";
 import {
   LETTER_FONT_SIZE_CLASSES,
   LETTER_FONT_SIZE_OPTIONS,
+  SUPPLY_AGREEMENTS_STORAGE_KEY,
   formatLetterDate,
+  getNextAgreementContractNo,
   normalizeFontSize,
   splitLetterParagraphs,
+  switchRefNoLanguage,
   tokenizeParagraphForSplit,
 } from "../../lib/letterUtils";
+import { SupplyAgreementSheet } from "./SupplyAgreementSheet";
+import type { SupplyAgreement } from "../../types";
 
 interface OfficialLetterModalProps {
   letter: OfficialLetter;
@@ -28,13 +33,14 @@ export function OfficialLetterModal({
   onUpdateFontSize,
   onClose,
 }: OfficialLetterModalProps) {
-  const { company } = useData();
+  const { company, hcbTypes = [] } = useData();
   const {
     name: companyName,
     nameAm: companyNameAm,
     phone: companyPhone,
     email: companyEmail,
     address: companyAddress,
+    tin: companyTin,
   } = getCompanyPrintDetails(company);
 
   useEffect(() => {
@@ -44,19 +50,73 @@ export function OfficialLetterModal({
     };
   }, []);
 
-  const isAm = letter.language === "am";
+  const isBlank = Boolean(letter.is_blank);
+  const [blankLang, setBlankLang] = useState<LetterLanguage>(letter.language);
+  const [blankRefNo, setBlankRefNo] = useState<string>(letter.ref_no || "");
+  const [blankDateISO, setBlankDateISO] = useState<string>(letter.date || "");
+  const [leaveRefEmpty, setLeaveRefEmpty] = useState<boolean>(false);
+  const [leaveDateEmpty, setLeaveDateEmpty] = useState<boolean>(false);
+
+  const getDefaultHcbPrice = (sizeCode: string) => {
+    const match = hcbTypes.find((h) => h.code.toUpperCase().includes(sizeCode));
+    return match ? String(match.default_price ?? 0) : "";
+  };
+
+  const [attachAgreement, setAttachAgreement] = useState<boolean>(false);
+  const [agSupplierAddress, setAgSupplierAddress] = useState<string>(() => (company?.address || "").trim());
+  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => (company?.city || "").trim());
+  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>("");
+  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>("");
+  const [agSupplierTin, setAgSupplierTin] = useState<string>(() => companyTin);
+  const [agSupplierPhone, setAgSupplierPhone] = useState<string>(() => companyPhone);
+
+  const [agCustomerName, setAgCustomerName] = useState<string>(
+    () => letter.recipient_organization || letter.recipient_name || ""
+  );
+  const [agCustomerAddress, setAgCustomerAddress] = useState<string>(
+    () => letter.recipient_address || ""
+  );
+  const [agCustomerCity, setAgCustomerCity] = useState<string>("");
+  const [agCustomerWoreda, setAgCustomerWoreda] = useState<string>("");
+  const [agCustomerHouseNo, setAgCustomerHouseNo] = useState<string>("");
+  const [agCustomerTin, setAgCustomerTin] = useState<string>("");
+  const [agCustomerPhone, setAgCustomerPhone] = useState<string>("");
+
+  const [agPrice10, setAgPrice10] = useState<string>(() => getDefaultHcbPrice("10"));
+  const [agPrice15, setAgPrice15] = useState<string>(() => getDefaultHcbPrice("15"));
+  const [agPrice20, setAgPrice20] = useState<string>(() => getDefaultHcbPrice("20"));
+  const [agPrice24, setAgPrice24] = useState<string>(() => getDefaultHcbPrice("24"));
+  const [agTransportIncluded, setAgTransportIncluded] = useState<boolean>(false);
+  const [agTransportExcluded, setAgTransportExcluded] = useState<boolean>(false);
+  const [agPaymentBlockQty, setAgPaymentBlockQty] = useState<string>("");
+
+  const autoContractNo = useMemo(() => {
+    try {
+      const raw = localStorage.getItem(SUPPLY_AGREEMENTS_STORAGE_KEY);
+      const parsed = raw ? (JSON.parse(raw) as SupplyAgreement[]) : [];
+      return getNextAgreementContractNo(Array.isArray(parsed) ? parsed : [], letter.date);
+    } catch {
+      return getNextAgreementContractNo([], letter.date);
+    }
+  }, [letter.date]);
+
+  const effectiveLang: LetterLanguage = isBlank ? blankLang : letter.language;
+  const isAm = effectiveLang === "am";
   const fontSize = normalizeFontSize(letter.font_size);
   const bodyFontClass = LETTER_FONT_SIZE_CLASSES[fontSize];
-  const formattedDate = formatLetterDate(letter.date, letter.language);
+  const effectiveRefNo = isBlank ? (leaveRefEmpty ? "" : blankRefNo.trim()) : letter.ref_no;
+  const effectiveDateISO = isBlank ? (leaveDateEmpty ? "" : blankDateISO) : letter.date;
+  const formattedDate = effectiveDateISO ? formatLetterDate(effectiveDateISO, effectiveLang) : "";
 
   const paragraphs = useMemo(() => {
+    if (isBlank) return [];
     const parsed = splitLetterParagraphs(letter.body);
     if (parsed.length > 0) return parsed;
     return letter.body.trim() ? [letter.body.trim()] : [];
-  }, [letter.body]);
+  }, [isBlank, letter.body]);
 
   const [pages, setPages] = useState<LetterPageData[]>(() => [
-    { blocks: paragraphs, showClosing: true },
+    { blocks: paragraphs, showClosing: !isBlank },
   ]);
 
   // Measurement refs for exact DOM-based pagination
@@ -128,8 +188,8 @@ export function OfficialLetterModal({
     const lineH = measureSingleLineHeight();
     const minFragmentHeight = lineH * 1.85; // Require at least ~2 lines to avoid orphan fragments
 
-    if (paragraphs.length === 0) {
-      setPages([{ blocks: [], showClosing: true }]);
+    if (isBlank || paragraphs.length === 0) {
+      setPages([{ blocks: [], showClosing: !isBlank }]);
       return;
     }
 
@@ -284,17 +344,18 @@ export function OfficialLetterModal({
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, [
+    isBlank,
     paragraphs,
     fontSize,
-    letter.language,
+    effectiveLang,
     letter.subject,
     letter.salutation,
     letter.closing,
     letter.recipient_name,
     letter.recipient_organization,
     letter.recipient_address,
-    letter.ref_no,
-    letter.date,
+    effectiveRefNo,
+    effectiveDateISO,
     companyName,
     companyNameAm,
     companyPhone,
@@ -302,7 +363,8 @@ export function OfficialLetterModal({
     companyAddress,
   ]);
 
-  const totalPages = pages.length;
+  const totalLetterPages = pages.length;
+  const totalPages = totalLetterPages + (attachAgreement ? 1 : 0);
 
   const renderCompanyHeader = () => (
     <header className="border-b-2 border-slate-900 pb-4 text-center space-y-1">
@@ -321,47 +383,62 @@ export function OfficialLetterModal({
     <div className="mt-5 space-y-5">
       {/* Reference Number & Date (Right-aligned) */}
       <div className="flex justify-end">
-        <div className={`text-right space-y-1 ${bodyFontClass} text-slate-950`}>
+        <div className={`text-right space-y-1.5 ${bodyFontClass} text-slate-950`}>
           <div>
             <span className="font-bold">{isAm ? "መ.ቁ፡ " : "Ref No: "}</span>
-            <span className="font-semibold">{letter.ref_no}</span>
+            {effectiveRefNo ? (
+              <span className="font-semibold">{effectiveRefNo}</span>
+            ) : (
+              <span className="inline-block w-36 border-b border-slate-700 align-baseline" />
+            )}
           </div>
           <div>
             <span className="font-bold">{isAm ? "ቀን፡ " : "Date: "}</span>
-            <span className="font-semibold">{formattedDate}</span>
+            {formattedDate ? (
+              <span className="font-semibold">{formattedDate}</span>
+            ) : (
+              <span className="inline-block w-36 border-b border-slate-700 align-baseline" />
+            )}
           </div>
         </div>
       </div>
 
-      {/* Recipient Section (Left-aligned) */}
-      {(letter.recipient_organization ||
-        letter.recipient_name ||
-        letter.recipient_address) && (
-        <div className={`space-y-0.5 text-left ${bodyFontClass} text-slate-950`}>
-          <p className="font-bold">{isAm ? "ለ፡" : "To:"}</p>
-          {letter.recipient_organization && (
-            <p className="font-bold">{letter.recipient_organization}</p>
+      {/* Recipient, Subject & Salutation omitted completely for Blank Letterhead */}
+      {!isBlank && (
+        <>
+          {/* Recipient Section (Left-aligned) */}
+          {(letter.recipient_organization ||
+            letter.recipient_name ||
+            letter.recipient_address) && (
+            <div className={`space-y-0.5 text-left ${bodyFontClass} text-slate-950`}>
+              <p className="font-bold">{isAm ? "ለ፡" : "To:"}</p>
+              {letter.recipient_organization && (
+                <p className="font-bold">{letter.recipient_organization}</p>
+              )}
+              {letter.recipient_name && (
+                <p className="font-semibold">{letter.recipient_name}</p>
+              )}
+              {letter.recipient_address && (
+                <p className="font-medium text-slate-900">{letter.recipient_address}</p>
+              )}
+            </div>
           )}
-          {letter.recipient_name && (
-            <p className="font-semibold">{letter.recipient_name}</p>
-          )}
-          {letter.recipient_address && (
-            <p className="font-medium text-slate-900">{letter.recipient_address}</p>
-          )}
-        </div>
-      )}
 
-      {/* Subject Line (Underlined) */}
-      <div className={`${bodyFontClass} text-slate-950 pt-1`}>
-        <span className="font-bold">{isAm ? "ጉዳዩ፡ " : "SUBJECT: "}</span>
-        <span className="font-bold underline underline-offset-4">{letter.subject}</span>
-      </div>
+          {/* Subject Line (Underlined) */}
+          {letter.subject && (
+            <div className={`${bodyFontClass} text-slate-950 pt-1`}>
+              <span className="font-bold">{isAm ? "ጉዳዩ፡ " : "SUBJECT: "}</span>
+              <span className="font-bold underline underline-offset-4">{letter.subject}</span>
+            </div>
+          )}
 
-      {/* Salutation */}
-      {letter.salutation && (
-        <p className={`${bodyFontClass} font-semibold text-slate-950`}>
-          {letter.salutation}
-        </p>
+          {/* Salutation */}
+          {letter.salutation && (
+            <p className={`${bodyFontClass} font-semibold text-slate-950`}>
+              {letter.salutation}
+            </p>
+          )}
+        </>
       )}
     </div>
   );
@@ -457,51 +534,265 @@ export function OfficialLetterModal({
     <div className="print-modal-backdrop fixed inset-0 z-[9999] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-6 bg-black/60 print:bg-white print:p-0">
       <div className="print-modal-content glass-popup w-full max-w-4xl my-auto max-h-[92vh] flex flex-col bg-white text-slate-900 rounded border border-slate-400 overflow-hidden print:max-h-none print:border-none print:shadow-none print:w-full print:max-w-full">
         {/* Controls Bar (Hidden during print) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-3 sm:p-4 border-b border-slate-300 bg-slate-100 shrink-0 print:hidden no-print">
-          <div>
-            <h3 className="text-sm font-black uppercase text-slate-900 tracking-tight">
-              Official Letter Preview
-            </h3>
-            <p className="text-xs text-slate-600">
-              {letter.ref_no} · {isAm ? "አማርኛ (Amharic)" : "English"} ·{" "}
-              <span className="font-bold text-slate-800">
-                {totalPages} {totalPages === 1 ? "Page" : "Pages"}
-              </span>
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-              <span>Font:</span>
-              <select
-                value={fontSize}
-                onChange={(e) =>
-                  onUpdateFontSize(letter.id, normalizeFontSize(e.target.value))
-                }
-                aria-label="Font size"
-                className="fiseha-input h-8 w-auto text-xs font-bold bg-white"
+        <div className="flex flex-col gap-3 p-3 sm:p-4 border-b border-slate-300 bg-slate-100 shrink-0 print:hidden no-print">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-black uppercase text-slate-900 tracking-tight">
+                {isBlank ? "Blank Official Letterhead Preview" : "Official Letter Preview"}
+              </h3>
+              <p className="text-xs text-slate-600">
+                {isBlank ? (
+                  <>
+                    Ref No &amp; Date only · Subject, Body &amp; To omitted ·{" "}
+                    {isAm ? "አማርኛ (Amharic)" : "English"}
+                  </>
+                ) : (
+                  <>
+                    {letter.ref_no} · {isAm ? "አማርኛ (Amharic)" : "English"} ·{" "}
+                    <span className="font-bold text-slate-800">
+                      {totalPages} {totalPages === 1 ? "Page" : "Pages"}
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-slate-300 bg-white text-xs font-bold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={attachAgreement}
+                  onChange={(e) => setAttachAgreement(e.target.checked)}
+                  className="rounded border-slate-400"
+                />
+                <span>Attach Agreement (Page 2)</span>
+              </label>
+              {!isBlank && (
+                <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <span>Font:</span>
+                  <select
+                    value={fontSize}
+                    onChange={(e) =>
+                      onUpdateFontSize(letter.id, normalizeFontSize(e.target.value))
+                    }
+                    aria-label="Font size"
+                    className="fiseha-input h-8 w-auto text-xs font-bold bg-white"
+                  >
+                    {LETTER_FONT_SIZE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="px-3 py-1.5 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
               >
-                {LETTER_FONT_SIZE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="px-3 py-1.5 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
-            >
-              Print Letter
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-200 cursor-pointer"
-            >
-              Close
-            </button>
+                {isBlank ? "Print Blank Letterhead" : "Print Letter"}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-200 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
+
+          {attachAgreement && (
+            <div className="space-y-2 pt-2 border-t border-slate-300 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <label className="font-bold text-slate-700">Customer:</label>
+                  <input
+                    type="text"
+                    value={agCustomerName}
+                    onChange={(e) => setAgCustomerName(e.target.value)}
+                    placeholder="ገዢ / Customer Name"
+                    className="fiseha-input h-7 w-40 text-xs bg-white"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-bold text-slate-700">HCB Prices (0=hide):</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={agPrice10}
+                    onChange={(e) => setAgPrice10(e.target.value)}
+                    placeholder="10"
+                    title="HCB 10 Price (0 to hide)"
+                    className="fiseha-input h-7 w-14 text-xs bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={agPrice15}
+                    onChange={(e) => setAgPrice15(e.target.value)}
+                    placeholder="15"
+                    title="HCB 15 Price (0 to hide)"
+                    className="fiseha-input h-7 w-14 text-xs bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={agPrice20}
+                    onChange={(e) => setAgPrice20(e.target.value)}
+                    placeholder="20"
+                    title="HCB 20 Price (0 to hide)"
+                    className="fiseha-input h-7 w-14 text-xs bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={agPrice24}
+                    onChange={(e) => setAgPrice24(e.target.value)}
+                    placeholder="24"
+                    title="HCB 24 Price (0 to hide)"
+                    className="fiseha-input h-7 w-14 text-xs bg-white font-mono"
+                  />
+                </div>
+                <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agTransportIncluded}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAgTransportIncluded(checked);
+                      if (checked) setAgTransportExcluded(false);
+                    }}
+                    className="rounded border-slate-400"
+                  />
+                  Transport Included
+                </label>
+                <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agTransportExcluded}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAgTransportExcluded(checked);
+                      if (checked) setAgTransportIncluded(false);
+                    }}
+                    className="rounded border-slate-400"
+                  />
+                  Transport Excluded
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <label className="font-bold text-slate-700">Block Qty (Sec 5):</label>
+                  <input
+                    type="text"
+                    value={agPaymentBlockQty}
+                    onChange={(e) => setAgPaymentBlockQty(e.target.value)}
+                    placeholder="e.g. 5,000"
+                    className="fiseha-input h-7 w-24 text-xs font-mono bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 bg-white p-1.5 rounded border border-slate-300">
+                  <span className="font-bold text-[11px] text-slate-700">አቅራቢ:</span>
+                  <input type="text" value={agSupplierAddress} onChange={(e) => setAgSupplierAddress(e.target.value)} placeholder="አድራሻ" className="fiseha-input h-6 w-20 text-[11px] bg-white" />
+                  <input type="text" value={agSupplierCity} onChange={(e) => setAgSupplierCity(e.target.value)} placeholder="ከተማ" className="fiseha-input h-6 w-20 text-[11px] bg-white" />
+                  <input type="text" value={agSupplierWoreda} onChange={(e) => setAgSupplierWoreda(e.target.value)} placeholder="ወረዳ" className="fiseha-input h-6 w-14 text-[11px] bg-white" />
+                  <input type="text" value={agSupplierHouseNo} onChange={(e) => setAgSupplierHouseNo(e.target.value)} placeholder="የቤ.ቁ" className="fiseha-input h-6 w-14 text-[11px] bg-white" />
+                  <input type="text" value={agSupplierTin} onChange={(e) => setAgSupplierTin(e.target.value)} placeholder="TIN" className="fiseha-input h-6 w-24 text-[11px] bg-white font-mono" />
+                  <input type="text" value={agSupplierPhone} onChange={(e) => setAgSupplierPhone(e.target.value)} placeholder="ስልክ" className="fiseha-input h-6 w-24 text-[11px] bg-white font-mono" />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 bg-white p-1.5 rounded border border-slate-300">
+                  <span className="font-bold text-[11px] text-slate-700">ገዢ:</span>
+                  <input type="text" value={agCustomerAddress} onChange={(e) => setAgCustomerAddress(e.target.value)} placeholder="አድራሻ" className="fiseha-input h-6 w-20 text-[11px] bg-white" />
+                  <input type="text" value={agCustomerCity} onChange={(e) => setAgCustomerCity(e.target.value)} placeholder="ከተማ" className="fiseha-input h-6 w-20 text-[11px] bg-white" />
+                  <input type="text" value={agCustomerWoreda} onChange={(e) => setAgCustomerWoreda(e.target.value)} placeholder="ወረዳ" className="fiseha-input h-6 w-14 text-[11px] bg-white" />
+                  <input type="text" value={agCustomerHouseNo} onChange={(e) => setAgCustomerHouseNo(e.target.value)} placeholder="የቤ.ቁ" className="fiseha-input h-6 w-14 text-[11px] bg-white" />
+                  <input type="text" value={agCustomerTin} onChange={(e) => setAgCustomerTin(e.target.value)} placeholder="TIN" className="fiseha-input h-6 w-24 text-[11px] bg-white font-mono" />
+                  <input type="text" value={agCustomerPhone} onChange={(e) => setAgCustomerPhone(e.target.value)} placeholder="ስልክ" className="fiseha-input h-6 w-24 text-[11px] bg-white font-mono" />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isBlank && (
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-300 text-xs">
+              <div className="inline-flex rounded border border-slate-300 bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBlankLang("am");
+                    setBlankRefNo((prev) => switchRefNoLanguage(prev, "am"));
+                  }}
+                  className={`px-2 py-1 rounded text-xs font-bold cursor-pointer ${
+                    blankLang === "am"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  አማርኛ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBlankLang("en");
+                    setBlankRefNo((prev) => switchRefNoLanguage(prev, "en"));
+                  }}
+                  className={`px-2 py-1 rounded text-xs font-bold cursor-pointer ${
+                    blankLang === "en"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  English
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label className="font-bold text-slate-700">Ref #:</label>
+                <input
+                  type="text"
+                  disabled={leaveRefEmpty}
+                  value={blankRefNo}
+                  onChange={(e) => setBlankRefNo(e.target.value)}
+                  className="fiseha-input h-7 w-32 text-xs font-mono font-bold bg-white disabled:opacity-50"
+                />
+                <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={leaveRefEmpty}
+                    onChange={(e) => setLeaveRefEmpty(e.target.checked)}
+                    className="rounded border-slate-400"
+                  />
+                  Blank line
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label className="font-bold text-slate-700">Date:</label>
+                <input
+                  type="date"
+                  disabled={leaveDateEmpty}
+                  value={blankDateISO}
+                  onChange={(e) => setBlankDateISO(e.target.value)}
+                  className="fiseha-input h-7 w-auto text-xs font-mono bg-white disabled:opacity-50"
+                />
+                <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={leaveDateEmpty}
+                    onChange={(e) => setLeaveDateEmpty(e.target.checked)}
+                    className="rounded border-slate-400"
+                  />
+                  Blank line
+                </label>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Scrollable Preview Area with Hidden Pagination Measurer */}
@@ -529,7 +820,7 @@ export function OfficialLetterModal({
           <div className="space-y-6 print:space-y-0">
             {pages.map((page, pageIdx) => {
               const isFirst = pageIdx === 0;
-              const isLast = pageIdx === totalPages - 1;
+              const isLast = !attachAgreement && pageIdx === totalLetterPages - 1;
               return (
                 <div
                   key={pageIdx}
@@ -563,6 +854,34 @@ export function OfficialLetterModal({
                 </div>
               );
             })}
+
+            {attachAgreement && (
+              <SupplyAgreementSheet
+                contractNo={autoContractNo}
+                dateISO={effectiveDateISO || letter.date}
+                supplierAddress={agSupplierAddress}
+                supplierCity={agSupplierCity}
+                supplierWoreda={agSupplierWoreda}
+                supplierHouseNo={agSupplierHouseNo}
+                supplierTin={agSupplierTin}
+                supplierPhone={agSupplierPhone}
+                customerName={agCustomerName}
+                customerAddress={agCustomerAddress}
+                customerCity={agCustomerCity}
+                customerWoreda={agCustomerWoreda}
+                customerHouseNo={agCustomerHouseNo}
+                customerTin={agCustomerTin}
+                customerPhone={agCustomerPhone}
+                priceHcb10={agPrice10}
+                priceHcb15={agPrice15}
+                priceHcb20={agPrice20}
+                priceHcb24={agPrice24}
+                transportIncluded={agTransportIncluded}
+                transportExcluded={agTransportExcluded}
+                paymentBlockQty={agPaymentBlockQty}
+                pageNumberLabel={`ገጽ ${totalPages} / ${totalPages}`}
+              />
+            )}
           </div>
         </div>
       </div>

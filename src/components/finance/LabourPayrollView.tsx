@@ -14,6 +14,7 @@ import { ConfirmDialog } from "../common/ConfirmDialog";
 import { notifySuccess, notifyError } from "../../lib/notify";
 import type { LabourPayment, LabourPaymentBreakdownItem } from "../../types";
 import { useShortcutNew } from "../../lib/shortcuts";
+import { sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
 
 export interface LoaderBreakdown {
   name: string;
@@ -78,10 +79,22 @@ export function LabourPayrollView() {
   const [weekEnd, setWeekEnd] = useState(currentWeek.end);
 
   const [notes, setNotes] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Transfer">("Cash");
+  const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Transfer" | "">("");
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleteRateId, setDeleteRateId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"payroll" | "rates">("payroll");
+  const [payrollDateSortOrder, setPayrollDateSortOrder] = useState<DateSortOrder>("desc");
+
+  const sortedLabourPayments = useMemo(
+    () =>
+      sortByDateOrder(
+        labourPayments,
+        (p) => p.week_start || p.date,
+        payrollDateSortOrder,
+        (p) => p.created_at
+      ),
+    [labourPayments, payrollDateSortOrder]
+  );
 
   // Popup state to view saved weekly payment details with the eye icon
   const [viewPayment, setViewPayment] = useState<LabourPayment | null>(null);
@@ -93,7 +106,7 @@ export function LabourPayrollView() {
   const [rateEdits, setRateEdits] = useState<Record<string, number>>({});
   const [isAddingRateModal, setIsAddingRateModal] = useState(false);
   const [newCustomType, setNewCustomType] = useState("");
-  const [newCustomUnit, setNewCustomUnit] = useState("Per Panel");
+  const [newCustomUnit, setNewCustomUnit] = useState("");
   const [newCustomAmount, setNewCustomAmount] = useState("");
   const [newCustomDesc, setNewCustomDesc] = useState("");
 
@@ -360,11 +373,14 @@ export function LabourPayrollView() {
       const opUnitLabel = machineRan ? `Week (${prodDays}d Run)` : "0 Days";
       const mixerUnitLabel = machineRan ? `Week (${prodDays}d Run)` : "0 Days";
 
+      const opName = m.operator_name?.trim() || `${m.code} Operator`;
+      const mixerName = m.mixer_operator_name?.trim() || `${m.code} Mixer`;
+
       generatedRows.push({
         id: `machine-op-${m.id}`,
         category: "machine_operator",
         machine_id: m.id,
-        type: `${m.code} Machine Operator`,
+        type: `${m.code} Operator: ${opName}`,
         quantity: machineRan ? 1 : 0,
         unit: opUnitLabel,
         rate: appliedOpRate,
@@ -375,7 +391,7 @@ export function LabourPayrollView() {
         id: `mixer-op-${m.id}`,
         category: "mixer_operator",
         machine_id: m.id,
-        type: `${m.code} Mixer Operator`,
+        type: `${m.code} Mixer: ${mixerName}`,
         quantity: machineRan ? 1 : 0,
         unit: mixerUnitLabel,
         rate: appliedMixerRate,
@@ -491,6 +507,10 @@ export function LabourPayrollView() {
   // Save payment as ONE single row for the week with itemized breakdown
   const handleSavePayment = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!paymentMethod) {
+      notifyError("Please select a Payment Method.");
+      return;
+    }
     if (totalLabour <= 0) {
       notifyError("Total labour payment must be greater than ETB 0.00 to record.");
       return;
@@ -535,6 +555,7 @@ export function LabourPayrollView() {
 
     if (success) {
       setNotes("");
+      setPaymentMethod("");
     }
   };
 
@@ -762,7 +783,7 @@ export function LabourPayrollView() {
                               value={r.type}
                               onChange={(e) => handleTypeChange(r.id, e.target.value)}
                               placeholder="Description..."
-                              className="fiseha-input py-1 px-2 text-[11px] sm:text-xs font-bold w-40 sm:w-52"
+                              className="fiseha-input h-10 sm:h-8 py-1.5 sm:py-1 px-2 text-base sm:text-xs font-bold min-w-[165px] w-44 sm:w-56"
                             />
                           ) : (
                             <div>
@@ -810,7 +831,7 @@ export function LabourPayrollView() {
                                 value={r.quantity === 0 ? "" : r.quantity}
                                 placeholder="1"
                                 onChange={(e) => handleQuantityChange(r.id, e.target.value === "" ? 0 : Number(e.target.value))}
-                                className="fiseha-input w-16 sm:w-24 py-1 px-1.5 sm:px-2 text-[11px] sm:text-xs font-bold tabular-nums"
+                                className="fiseha-input h-10 sm:h-8 w-24 min-w-[96px] sm:w-24 py-1.5 sm:py-1 px-2 text-base sm:text-xs font-bold tabular-nums"
                               />
                               <span className="text-[9px] text-muted-foreground hidden sm:inline">
                                 {r.unit}
@@ -838,7 +859,7 @@ export function LabourPayrollView() {
                                 value={r.rate === 0 ? "" : r.rate}
                                 placeholder="0.00"
                                 onChange={(e) => handleRateChange(r.id, e.target.value === "" ? 0 : Number(e.target.value))}
-                                className="fiseha-input w-20 sm:w-28 py-1 px-1.5 sm:px-2 text-[11px] sm:text-xs font-bold tabular-nums"
+                                className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] sm:w-28 py-1.5 sm:py-1 px-2 text-base sm:text-xs font-bold tabular-nums"
                               />
                             </div>
                           ) : (
@@ -892,10 +913,12 @@ export function LabourPayrollView() {
                   Payment Method:
                 </label>
                 <select
+                  required
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as "Cash" | "Transfer")}
+                  onChange={(e) => setPaymentMethod(e.target.value as "Cash" | "Transfer" | "")}
                   className="fiseha-input text-xs py-1 px-2 font-bold"
                 >
+                  <option value="">-- Select Payment Method --</option>
                   <option value="Cash">Cash (Factory Safe)</option>
                   <option value="Transfer">Bank Transfer</option>
                 </select>
@@ -927,14 +950,24 @@ export function LabourPayrollView() {
 
           {/* Card 4: Past Payments - 1 row per weekly payment with Eye icon */}
           <div className="fiseha-card p-3.5 sm:p-5 bg-white/70 dark:bg-slate-900/60 shadow-xs space-y-3 sm:space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h2 className="text-xs sm:text-sm font-bold text-foreground">Past Payments</h2>
-              <span className="text-[10px] sm:text-xs text-muted-foreground font-semibold">
-                {labourPayments.length} recorded payments
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] sm:text-xs text-muted-foreground font-semibold">
+                  {sortedLabourPayments.length} recorded payments
+                </span>
+                <select
+                  value={payrollDateSortOrder}
+                  onChange={(e) => setPayrollDateSortOrder(e.target.value as DateSortOrder)}
+                  className="fiseha-input h-8 text-xs w-36"
+                >
+                  <option value="desc">Newest First</option>
+                  <option value="asc">Oldest First</option>
+                </select>
+              </div>
             </div>
 
-            {labourPayments.length === 0 ? (
+            {sortedLabourPayments.length === 0 ? (
               <p className="text-xs text-muted-foreground py-4 text-center">
                 No past labour payments recorded yet.
               </p>
@@ -953,7 +986,7 @@ export function LabourPayrollView() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40 text-foreground">
-                    {labourPayments.map((p) => {
+                    {sortedLabourPayments.map((p) => {
                       const startDay = getShortDayName(p.week_start) || "Sun";
                       const endDay = getShortDayName(p.week_end) || "Sat";
                       const displayPeriod = p.week_start && p.week_end
@@ -1418,17 +1451,17 @@ export function LabourPayrollView() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!newCustomType.trim()) return;
+                if (!newCustomType.trim() || !newCustomUnit.trim()) return;
                 const amt = Math.max(0, Number(newCustomAmount) || 0);
                 addLabourRate({
                   rate_type: newCustomType.trim(),
-                  unit: newCustomUnit.trim() || "Per Panel",
+                  unit: newCustomUnit.trim(),
                   rate_amount: amt,
                   description: newCustomDesc.trim() || undefined,
                   effective_date: todayISO(),
                 });
                 setNewCustomType("");
-                setNewCustomUnit("Per Panel");
+                setNewCustomUnit("");
                 setNewCustomAmount("");
                 setNewCustomDesc("");
                 setIsAddingRateModal(false);
@@ -1460,6 +1493,7 @@ export function LabourPayrollView() {
                     className="fiseha-input h-9 text-xs"
                     required
                   >
+                    <option value="">-- Select Rate Unit --</option>
                     <option value="Per Panel">Per Panel</option>
                     <option value="Per Block">Per Block</option>
                     <option value="Per Day">Per Day</option>

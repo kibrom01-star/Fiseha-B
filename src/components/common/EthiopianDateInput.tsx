@@ -7,6 +7,7 @@ import {
   getDaysInEthiopianMonth,
   EthiopianDate,
 } from "../../lib/ethiopianCalendar";
+import { todayISO } from "../../lib/format";
 
 export interface EthiopianDateInputProps {
   value: string; // ISO date string: YYYY-MM-DD
@@ -48,7 +49,7 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
 
   const validIso = useMemo(() => {
     if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-      return new Date().toISOString().split("T")[0];
+      return todayISO();
     }
     return value;
   }, [value]);
@@ -99,7 +100,7 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
   };
 
   const handleSetToday = () => {
-    const todayIso = new Date().toISOString().split("T")[0];
+    const todayIso = todayISO();
     onChange(todayIso);
     const todayEth = toEthiopianDate(todayIso);
     setBrowseYear(todayEth.year);

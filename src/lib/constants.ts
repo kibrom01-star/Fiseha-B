@@ -74,10 +74,10 @@ export const DEFAULT_MACHINES: Machine[] = [
 ];
 
 export const DEFAULT_HCB_TYPES: HcbType[] = [
-  { id: "hcb-10", code: "HCB 10", name: "HCB 10", blocks_per_panel: 6, default_price: 24, description: "10×20×40" },
-  { id: "hcb-15", code: "HCB 15", name: "HCB 15", blocks_per_panel: 5, default_price: 28, description: "15×20×40" },
-  { id: "hcb-20", code: "HCB 20", name: "HCB 20", blocks_per_panel: 4, default_price: 34, description: "20×20×40" },
-  { id: "hcb-24", code: "HCB 24", name: "HCB 24", blocks_per_panel: 3, default_price: 42, description: "HCB 24 CM" },
+  { id: "hcb-10", code: "HCB 10", name: "HCB 10", blocks_per_panel: 6, panels_per_cement_bag: 15, default_price: 24, description: "10×20×40" },
+  { id: "hcb-15", code: "HCB 15", name: "HCB 15", blocks_per_panel: 5, panels_per_cement_bag: 15, default_price: 28, description: "15×20×40" },
+  { id: "hcb-20", code: "HCB 20", name: "HCB 20", blocks_per_panel: 4, panels_per_cement_bag: 15, default_price: 34, description: "20×20×40" },
+  { id: "hcb-24", code: "HCB 24", name: "HCB 24", blocks_per_panel: 3, panels_per_cement_bag: 15, default_price: 42, description: "HCB 24 CM" },
 ];
 
 export const DEFAULT_LABOUR_RATES: LabourRate[] = [

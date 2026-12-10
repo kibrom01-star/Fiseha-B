@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from "react";
 import { useData } from "../../context/DataContext";
-import type { LetterFontSize, LetterLanguage, OfficialLetter } from "../../types";
+import type { LetterFontSize, LetterLanguage, OfficialLetter, SupplyAgreement } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { EmptyState } from "../common/EmptyState";
@@ -11,6 +11,7 @@ import {
   buildSavedCustomerSuggestions,
   type SavedCustomerSuggestion,
 } from "../../lib/entitySuggestions";
+import { getCompanyPrintDetails } from "../../lib/constants";
 import { todayISO } from "../../lib/format";
 import { notifyError, notifySuccess } from "../../lib/notify";
 import { useShortcutNew } from "../../lib/shortcuts";
@@ -20,7 +21,10 @@ import {
   LETTER_FONT_SIZE_OPTIONS,
   LETTER_SALUTATIONS,
   OFFICIAL_LETTERS_STORAGE_KEY,
+  OFFICIAL_LETTER_TEMPLATES,
+  SUPPLY_AGREEMENTS_STORAGE_KEY,
   formatLetterDate,
+  getNextAgreementContractNo,
   getNextLetterRefNo,
   mapClosingForLanguage,
   mapSalutationForLanguage,
@@ -29,6 +33,8 @@ import {
   updateRefNoYearForDate,
 } from "../../lib/letterUtils";
 import { OfficialLetterModal } from "./OfficialLetterModal";
+import { SupplyAgreementModal } from "./SupplyAgreementModal";
+import { SupplyAgreementSheet } from "./SupplyAgreementSheet";
 import {
   clearDraft,
   FISEHA_DRAFTS_HYDRATED_EVENT,
@@ -36,6 +42,8 @@ import {
   saveDraft,
   saveKvMirror,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
+import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
 
 function loadLetters(): OfficialLetter[] {
   try {
@@ -48,16 +56,32 @@ function loadLetters(): OfficialLetter[] {
   }
 }
 
+function loadAgreements(): SupplyAgreement[] {
+  try {
+    const raw = localStorage.getItem(SUPPLY_AGREEMENTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export function OfficialLettersView() {
-  const { customers = [], sales = [], orders = [] } = useData();
+  const { customers = [], sales = [], orders = [], company, hcbTypes = [] } = useData();
   const initialDraft = useMemo(() => loadDraft<any>("official_letter"), []);
 
+  const [activePage, setActivePage] = useState<"letters" | "agreement">("letters");
   const [letters, setLetters] = useState<OfficialLetter[]>(() => loadLetters());
+  const [agreements, setAgreements] = useState<SupplyAgreement[]>(() => loadAgreements());
   const [search, setSearch] = useState("");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
   const [editingId, setEditingId] = useState<string | null>(() => initialDraft?.data?.editingId ?? null);
   const [printingLetter, setPrintingLetter] = useState<OfficialLetter | null>(null);
+  const [printingAgreement, setPrintingAgreement] = useState<SupplyAgreement | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [deleteAgreementId, setDeleteAgreementId] = useState<string | null>(null);
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
 
   useEffect(() => {
@@ -68,6 +92,63 @@ export function OfficialLettersView() {
       // ignore storage quota errors
     }
   }, [letters]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUPPLY_AGREEMENTS_STORAGE_KEY, JSON.stringify(agreements));
+      saveKvMirror(SUPPLY_AGREEMENTS_STORAGE_KEY, agreements);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [agreements]);
+
+  const getDefaultHcbPrice = (sizeCode: string) => {
+    const match = hcbTypes.find((h) => h.code.toUpperCase().includes(sizeCode));
+    return match ? String(match.default_price ?? 0) : "";
+  };
+
+  const {
+    name: companyName,
+    nameAm: companyNameAm,
+    phone: companyPhone,
+    tin: companyTin,
+  } = getCompanyPrintDetails(company);
+  const supplierDisplayName = (companyNameAm || companyName || "ፊሰሃ ሃሎው ኮንክሪት ፋብሪካ").trim();
+
+  // Agreement Page (Page 2) state - Dates & Ref are auto, supplier from settings (editable)
+  const [agDate, setAgDate] = useState<string>(() => todayISO());
+  const [agContractNo, setAgContractNo] = useState<string>(() =>
+    getNextAgreementContractNo(loadAgreements(), todayISO())
+  );
+  const [agEditingId, setAgEditingId] = useState<string | null>(null);
+  const [agSupplierName, setAgSupplierName] = useState<string>(() => supplierDisplayName);
+  const [agSupplierAddress, setAgSupplierAddress] = useState<string>(() => (company?.address || "").trim());
+  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => (company?.city || "").trim());
+  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>("");
+  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>("");
+  const [agSupplierTin, setAgSupplierTin] = useState<string>(() => companyTin);
+  const [agSupplierPhone, setAgSupplierPhone] = useState<string>(() => companyPhone);
+
+  const [agCustomerName, setAgCustomerName] = useState<string>("");
+  const [agCustomerAddress, setAgCustomerAddress] = useState<string>("");
+  const [agCustomerCity, setAgCustomerCity] = useState<string>("");
+  const [agCustomerWoreda, setAgCustomerWoreda] = useState<string>("");
+  const [agCustomerHouseNo, setAgCustomerHouseNo] = useState<string>("");
+  const [agCustomerTin, setAgCustomerTin] = useState<string>("");
+  const [agCustomerPhone, setAgCustomerPhone] = useState<string>("");
+
+  const [agPrice10, setAgPrice10] = useState<string>("");
+  const [agPrice15, setAgPrice15] = useState<string>("");
+  const [agPrice20, setAgPrice20] = useState<string>("");
+  const [agPrice24, setAgPrice24] = useState<string>("");
+  const [agTransportIncluded, setAgTransportIncluded] = useState<boolean>(false);
+  const [agTransportExcluded, setAgTransportExcluded] = useState<boolean>(false);
+  const [agPaymentBlockQty, setAgPaymentBlockQty] = useState<string>("");
+  const [agPaymentTermOption, setAgPaymentTermOption] = useState<string>("1 month");
+  const [agPaymentTermCustom, setAgPaymentTermCustom] = useState<string>("");
+  const [agDeliveryLocation, setAgDeliveryLocation] = useState<string>("");
+  const [agSection5CustomEnabled, setAgSection5CustomEnabled] = useState<boolean>(false);
+  const [agSection5CustomText, setAgSection5CustomText] = useState<string>("");
 
   // Editor form state
   const [language, setLanguage] = useState<LetterLanguage>(() => initialDraft?.data?.language || "am");
@@ -93,6 +174,7 @@ export function OfficialLettersView() {
   const [closing, setClosing] = useState<string>(
     () => initialDraft?.data?.closing || LETTER_CLOSINGS[0].am
   );
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null);
 
   useEffect(() => {
     const handleHydrated = () => {
@@ -120,9 +202,136 @@ export function OfficialLettersView() {
         }
       }
     };
+    const handleRestored = () => {
+      setLetters(loadLetters());
+      setAgreements(loadAgreements());
+    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    return () => window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    return () => {
+      window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
+      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
+    };
   }, [modalOpen]);
+
+  const handleResetAgreementForm = (currentAgreements = agreements) => {
+    const today = todayISO();
+    setAgEditingId(null);
+    setAgDate(today);
+    setAgContractNo(getNextAgreementContractNo(currentAgreements, today));
+    setAgSupplierName(supplierDisplayName);
+    setAgSupplierAddress((company?.address || "").trim());
+    setAgSupplierCity((company?.city || "").trim());
+    setAgSupplierWoreda("");
+    setAgSupplierHouseNo("");
+    setAgSupplierTin(companyTin);
+    setAgSupplierPhone(companyPhone);
+    setAgCustomerName("");
+    setAgCustomerAddress("");
+    setAgCustomerCity("");
+    setAgCustomerWoreda("");
+    setAgCustomerHouseNo("");
+    setAgCustomerTin("");
+    setAgCustomerPhone("");
+    setAgPrice10("");
+    setAgPrice15("");
+    setAgPrice20("");
+    setAgPrice24("");
+    setAgTransportIncluded(false);
+    setAgTransportExcluded(false);
+    setAgPaymentBlockQty("");
+    setAgPaymentTermOption("1 month");
+    setAgPaymentTermCustom("");
+    setAgDeliveryLocation("");
+    setAgSection5CustomEnabled(false);
+    setAgSection5CustomText("");
+  };
+
+  const buildCurrentAgreementRecord = (): SupplyAgreement => {
+    const nowISO = new Date().toISOString();
+    const existing = agEditingId ? agreements.find((a) => a.id === agEditingId) : undefined;
+    return {
+      id: agEditingId || "agr-" + Math.random().toString(36).substring(2, 9),
+      contract_no: agContractNo.trim() || getNextAgreementContractNo(agreements, agDate),
+      date: agDate || todayISO(),
+      supplier_name: agSupplierName.trim() || supplierDisplayName,
+      supplier_address: agSupplierAddress.trim(),
+      supplier_city: agSupplierCity.trim(),
+      supplier_woreda: agSupplierWoreda.trim(),
+      supplier_house_no: agSupplierHouseNo.trim(),
+      supplier_tin: agSupplierTin.trim(),
+      supplier_phone: agSupplierPhone.trim(),
+      customer_name: agCustomerName.trim(),
+      customer_address: agCustomerAddress.trim(),
+      customer_city: agCustomerCity.trim(),
+      customer_woreda: agCustomerWoreda.trim(),
+      customer_house_no: agCustomerHouseNo.trim(),
+      customer_tin: agCustomerTin.trim(),
+      customer_phone: agCustomerPhone.trim(),
+      price_hcb_10: agPrice10.trim(),
+      price_hcb_15: agPrice15.trim(),
+      price_hcb_20: agPrice20.trim(),
+      price_hcb_24: agPrice24.trim(),
+      transport_included: agTransportIncluded,
+      transport_excluded: agTransportExcluded,
+      payment_block_qty: agPaymentBlockQty.trim(),
+      payment_term_option: agPaymentTermOption,
+      payment_term_custom: agPaymentTermCustom.trim(),
+      delivery_location: agDeliveryLocation.trim(),
+      section_5_custom_enabled: agSection5CustomEnabled,
+      section_5_custom_text: agSection5CustomText.trim(),
+      created_at: existing?.created_at || nowISO,
+      updated_at: nowISO,
+    };
+  };
+
+  const handleSaveAgreement = (andPrint: boolean) => {
+    const record = buildCurrentAgreementRecord();
+    if (agEditingId) {
+      setAgreements((prev) => prev.map((a) => (a.id === agEditingId ? record : a)));
+      notifySuccess(`Supply agreement ${record.contract_no} updated.`);
+    } else {
+      const nextList = [record, ...agreements];
+      setAgreements(nextList);
+      notifySuccess(`Supply agreement ${record.contract_no} saved.`);
+      handleResetAgreementForm(nextList);
+    }
+    if (andPrint) {
+      setPrintingAgreement(record);
+    }
+  };
+
+  const handleLoadAgreement = (ag: SupplyAgreement) => {
+    setAgEditingId(ag.id);
+    setAgContractNo(ag.contract_no);
+    setAgDate(ag.date);
+    setAgSupplierName(ag.supplier_name ?? supplierDisplayName);
+    setAgSupplierAddress(ag.supplier_address ?? (company?.address || "").trim());
+    setAgSupplierCity(ag.supplier_city ?? (company?.city || "").trim());
+    setAgSupplierWoreda(ag.supplier_woreda ?? "");
+    setAgSupplierHouseNo(ag.supplier_house_no ?? "");
+    setAgSupplierTin(ag.supplier_tin ?? companyTin);
+    setAgSupplierPhone(ag.supplier_phone ?? companyPhone);
+    setAgCustomerName(ag.customer_name);
+    setAgCustomerAddress(ag.customer_address ?? "");
+    setAgCustomerCity(ag.customer_city ?? "");
+    setAgCustomerWoreda(ag.customer_woreda ?? "");
+    setAgCustomerHouseNo(ag.customer_house_no ?? "");
+    setAgCustomerTin(ag.customer_tin ?? "");
+    setAgCustomerPhone(ag.customer_phone ?? "");
+    setAgPrice10(ag.price_hcb_10);
+    setAgPrice15(ag.price_hcb_15);
+    setAgPrice20(ag.price_hcb_20);
+    setAgPrice24(ag.price_hcb_24);
+    setAgTransportIncluded(ag.transport_included);
+    setAgTransportExcluded(ag.transport_excluded);
+    setAgPaymentBlockQty(ag.payment_block_qty ?? "");
+    setAgPaymentTermOption(ag.payment_term_option ?? "1 month");
+    setAgPaymentTermCustom(ag.payment_term_custom ?? "");
+    setAgDeliveryLocation(ag.delivery_location ?? "");
+    setAgSection5CustomEnabled(ag.section_5_custom_enabled ?? false);
+    setAgSection5CustomText(ag.section_5_custom_text ?? "");
+  };
 
   useEffect(() => {
     if (!modalOpen) return;
@@ -189,8 +398,28 @@ export function OfficialLettersView() {
     setSalutation(LETTER_SALUTATIONS[0][defaultLang]);
     setBody("");
     setClosing(LETTER_CLOSINGS[0][defaultLang]);
+    setActiveTemplateId(null);
     setDraftRecovered(false);
     setModalOpen(true);
+  };
+
+  const handleOpenBlankLetterhead = (overrideLang?: LetterLanguage, overrideRef?: string, overrideDate?: string) => {
+    const lang: LetterLanguage = overrideLang || "am";
+    const dateVal = overrideDate || todayISO();
+    const nextRef = overrideRef?.trim() || getNextLetterRefNo(letters, lang, dateVal);
+    setPrintingLetter({
+      id: "blank-letterhead",
+      ref_no: nextRef,
+      date: dateVal,
+      language: lang,
+      font_size: 14,
+      is_blank: true,
+      subject: "",
+      salutation: "",
+      body: "",
+      closing: "",
+      created_at: new Date().toISOString(),
+    });
   };
 
   useShortcutNew(handleOpenNew);
@@ -209,14 +438,45 @@ export function OfficialLettersView() {
     setSalutation(letter.salutation || LETTER_SALUTATIONS[0][lang]);
     setBody(letter.body || "");
     setClosing(letter.closing || LETTER_CLOSINGS[0][lang]);
+    setActiveTemplateId(null);
     setDraftRecovered(false);
     setModalOpen(true);
   };
 
+  const handleApplyTemplate = (templateId: string) => {
+    const tpl = OFFICIAL_LETTER_TEMPLATES.find((t) => t.id === templateId);
+    if (!tpl) return;
+    const content = tpl[language];
+    setSubject(content.subject);
+    setSalutation(content.salutation);
+    setBody(content.body);
+    setClosing(content.closing);
+    setActiveTemplateId(templateId);
+  };
+
   const handleLanguageSwitch = (nextLang: LetterLanguage) => {
     if (nextLang === language) return;
+    const prevLang = language;
     setLanguage(nextLang);
     setRefNo((prev) => switchRefNoLanguage(prev, nextLang));
+
+    if (activeTemplateId) {
+      const tpl = OFFICIAL_LETTER_TEMPLATES.find((t) => t.id === activeTemplateId);
+      if (tpl) {
+        const prevContent = tpl[prevLang];
+        const nextContent = tpl[nextLang];
+        if (subject.trim() === prevContent.subject.trim()) {
+          setSubject(nextContent.subject);
+        }
+        if (body.trim() === prevContent.body.trim()) {
+          setBody(nextContent.body);
+        }
+        setSalutation(nextContent.salutation);
+        setClosing(nextContent.closing);
+        return;
+      }
+    }
+
     setSalutation((prev) => mapSalutationForLanguage(prev, nextLang));
     setClosing((prev) => mapClosingForLanguage(prev, nextLang));
   };
@@ -303,8 +563,8 @@ export function OfficialLettersView() {
   };
 
   const filtered = useMemo(() => {
-    const sorted = [...letters].sort(
-      (a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at)
+    const sorted = [...letters].sort((a, b) =>
+      compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at)
     );
     if (!search.trim()) return sorted;
     const q = search.toLowerCase();
@@ -318,7 +578,7 @@ export function OfficialLettersView() {
         l.body.toLowerCase().includes(q) ||
         l.date.includes(q)
     );
-  }, [letters, search]);
+  }, [letters, search, dateSortOrder]);
 
   const metrics = useMemo(() => {
     const amCount = letters.filter((l) => l.language === "am").length;
@@ -331,17 +591,84 @@ export function OfficialLettersView() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Official Letters"
-        subtitle="Draft, save, and print formal Amharic & English official letterhead correspondence"
+        title="Official Letters & Supply Agreement"
+        subtitle="Draft, save, and print formal official letters (Page 1) and Amharic HCB Supply Agreements (Page 2)"
         actions={
-          <Button
-            onClick={handleOpenNew}
-            className="bg-slate-900 hover:bg-black text-white font-bold"
-          >
-            + New Official Letter
-          </Button>
+          activePage === "letters" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleOpenBlankLetterhead()}
+                className="font-bold whitespace-nowrap"
+              >
+                Blank Letterhead (Ref &amp; Date)
+              </Button>
+              <Button
+                onClick={handleOpenNew}
+                className="bg-slate-900 hover:bg-black text-white font-bold whitespace-nowrap"
+              >
+                + New Official Letter
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleResetAgreementForm()}
+                className="font-bold whitespace-nowrap"
+              >
+                + New Agreement
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleSaveAgreement(false)}
+                className="font-bold whitespace-nowrap"
+              >
+                Save Agreement
+              </Button>
+              <Button
+                type="button"
+                onClick={() => setPrintingAgreement(buildCurrentAgreementRecord())}
+                className="bg-slate-900 hover:bg-black text-white font-bold whitespace-nowrap"
+              >
+                Print Agreement
+              </Button>
+            </div>
+          )
         }
       />
+
+      {/* Page Switcher Tabs: Letter | Agreement */}
+      <div className="fiseha-card p-1.5 inline-flex flex-wrap items-center gap-1 bg-white">
+        <button
+          type="button"
+          onClick={() => setActivePage("letters")}
+          className={`px-3.5 py-2 rounded text-xs font-bold transition cursor-pointer ${
+            activePage === "letters"
+              ? "bg-slate-900 text-white"
+              : "text-slate-700 hover:bg-slate-100"
+          }`}
+        >
+          Letter ({letters.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActivePage("agreement")}
+          className={`px-3.5 py-2 rounded text-xs font-bold transition cursor-pointer ${
+            activePage === "agreement"
+              ? "bg-slate-900 text-white"
+              : "text-slate-700 hover:bg-slate-100"
+          }`}
+        >
+          Agreement ({agreements.length})
+        </button>
+      </div>
+
+      {activePage === "letters" ? (
+        <>
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -382,15 +709,27 @@ export function OfficialLettersView() {
         </div>
       </div>
 
-      {/* Search */}
-      <div className="fiseha-card p-3.5">
-        <input
-          type="text"
-          placeholder="Search ref no (ፍብ / FIB), recipient, organization, subject, date..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="fiseha-input h-9 text-xs"
-        />
+      {/* Search & Date Order */}
+      <div className="fiseha-card p-3.5 flex flex-col sm:flex-row gap-3 items-center justify-between">
+        <div className="w-full sm:flex-1 min-w-0">
+          <input
+            type="text"
+            placeholder="Search ref no (ፍብ / FIB), recipient, organization, subject, date..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="fiseha-input h-9 text-xs w-full"
+          />
+        </div>
+        <div className="w-full sm:w-auto shrink-0">
+          <select
+            value={dateSortOrder}
+            onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+            className="fiseha-input h-9 text-xs w-full sm:w-40"
+          >
+            <option value="desc">Newest First</option>
+            <option value="asc">Oldest First</option>
+          </select>
+        </div>
       </div>
 
       {/* Letters List */}
@@ -487,6 +826,537 @@ export function OfficialLettersView() {
           </div>
         </div>
       )}
+        </>
+      ) : (
+        <div className="space-y-5">
+          {/* Page 2 Controls: Editable Ref & Date, Both Parties Details, HCB Prices, Transport, Payment Terms, Delivery Location */}
+          <div className="fiseha-card p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border">
+              <div>
+                <h2 className="text-sm font-black uppercase tracking-tight text-foreground">
+                  የብሎኬት (HCB) አቅርቦት ውል — Agreement Controls
+                </h2>
+                <p className="text-[11px] text-muted-foreground">
+                  Edit Contract No &amp; Date below · Enter 0 on an HCB price to hide that row
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <label className="font-bold text-slate-700">የውል ቁጥር:</label>
+                  <input
+                    type="text"
+                    value={agContractNo}
+                    onChange={(e) => setAgContractNo(e.target.value)}
+                    className="fiseha-input h-7 w-28 text-xs font-mono font-bold bg-white"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="font-bold text-slate-700">የውል ቀን:</label>
+                  <input
+                    type="date"
+                    value={agDate}
+                    onChange={(e) => {
+                      const d = e.target.value;
+                      setAgDate(d);
+                      if (!agEditingId && d) {
+                        setAgContractNo(getNextAgreementContractNo(agreements, d));
+                      }
+                    }}
+                    className="fiseha-input h-7 w-auto text-xs font-mono bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Both Parties Structured Inputs */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Supplier Inputs */}
+              <div className="p-3 rounded border border-border bg-slate-50/70 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+                    አቅራቢ (Supplier Details)
+                  </span>
+                  <span className="text-[10px] font-semibold text-muted-foreground">
+                    Default from Settings
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="sm:col-span-3">
+                    <label className="fiseha-label">አቅራቢ (Supplier Name)</label>
+                    <input
+                      type="text"
+                      value={agSupplierName}
+                      onChange={(e) => setAgSupplierName(e.target.value)}
+                      placeholder={supplierDisplayName}
+                      className="fiseha-input h-8 text-xs font-semibold bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">አድራሻ</label>
+                    <input
+                      type="text"
+                      value={agSupplierAddress}
+                      onChange={(e) => setAgSupplierAddress(e.target.value)}
+                      placeholder="አድራሻ..."
+                      className="fiseha-input h-8 text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">ከተማ</label>
+                    <input
+                      type="text"
+                      value={agSupplierCity}
+                      onChange={(e) => setAgSupplierCity(e.target.value)}
+                      placeholder="ከተማ..."
+                      className="fiseha-input h-8 text-xs bg-white"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label className="fiseha-label">ወረዳ</label>
+                      <input
+                        type="text"
+                        value={agSupplierWoreda}
+                        onChange={(e) => setAgSupplierWoreda(e.target.value)}
+                        placeholder="ወረዳ"
+                        className="fiseha-input h-8 text-xs bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="fiseha-label">የቤ.ቁ</label>
+                      <input
+                        type="text"
+                        value={agSupplierHouseNo}
+                        onChange={(e) => setAgSupplierHouseNo(e.target.value)}
+                        placeholder="የቤ.ቁ"
+                        className="fiseha-input h-8 text-xs bg-white"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="fiseha-label">TIN</label>
+                    <input
+                      type="text"
+                      value={agSupplierTin}
+                      onChange={(e) => setAgSupplierTin(e.target.value)}
+                      placeholder="TIN..."
+                      className="fiseha-input h-8 text-xs font-mono bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="fiseha-label">ስልክ ቁጥር (Phone)</label>
+                    <input
+                      type="text"
+                      value={agSupplierPhone}
+                      onChange={(e) => setAgSupplierPhone(e.target.value)}
+                      placeholder="ስልክ ቁጥር..."
+                      className="fiseha-input h-8 text-xs font-mono bg-white"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Buyer / Customer Inputs */}
+              <div className="p-3 rounded border border-border bg-slate-50/70 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+                    ገዢ (Buyer / Customer Details)
+                  </span>
+                  <span className="text-[10px] font-semibold text-muted-foreground">
+                    Saved customer autocomplete
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="sm:col-span-3">
+                    <label className="fiseha-label">ገዢ / Customer Name</label>
+                    <AutocompleteInput<SavedCustomerSuggestion>
+                      placeholder="Type or select customer name..."
+                      value={agCustomerName}
+                      onChange={setAgCustomerName}
+                      items={savedCustomerSuggestions}
+                      getPrimaryLabel={(c) => c.name}
+                      getSearchText={(c) => `${c.name} ${c.phone} ${c.tin} ${c.address}`}
+                      getMetaChips={(c) => [
+                        { label: "Phone", value: c.phone },
+                        { label: "TIN", value: c.tin },
+                        { label: "Address", value: c.address },
+                      ]}
+                      onSelect={(item) => {
+                        setAgCustomerName(item.name);
+                        if (item.phone) setAgCustomerPhone(item.phone);
+                        if (item.tin) setAgCustomerTin(item.tin);
+                        if (item.address) setAgCustomerAddress(item.address);
+                      }}
+                      className="fiseha-input h-8 text-xs font-semibold bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">አድራሻ</label>
+                    <input
+                      type="text"
+                      value={agCustomerAddress}
+                      onChange={(e) => setAgCustomerAddress(e.target.value)}
+                      placeholder="አድራሻ..."
+                      className="fiseha-input h-8 text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">ከተማ</label>
+                    <input
+                      type="text"
+                      value={agCustomerCity}
+                      onChange={(e) => setAgCustomerCity(e.target.value)}
+                      placeholder="ከተማ..."
+                      className="fiseha-input h-8 text-xs bg-white"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label className="fiseha-label">ወረዳ</label>
+                      <input
+                        type="text"
+                        value={agCustomerWoreda}
+                        onChange={(e) => setAgCustomerWoreda(e.target.value)}
+                        placeholder="ወረዳ"
+                        className="fiseha-input h-8 text-xs bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="fiseha-label">የቤ.ቁ</label>
+                      <input
+                        type="text"
+                        value={agCustomerHouseNo}
+                        onChange={(e) => setAgCustomerHouseNo(e.target.value)}
+                        placeholder="የቤ.ቁ"
+                        className="fiseha-input h-8 text-xs bg-white"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="fiseha-label">TIN</label>
+                    <input
+                      type="text"
+                      value={agCustomerTin}
+                      onChange={(e) => setAgCustomerTin(e.target.value)}
+                      placeholder="TIN..."
+                      className="fiseha-input h-8 text-xs font-mono bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="fiseha-label">ስልክ ቁጥር (Phone)</label>
+                    <input
+                      type="text"
+                      value={agCustomerPhone}
+                      onChange={(e) => setAgCustomerPhone(e.target.value)}
+                      placeholder="ስልክ ቁጥር..."
+                      className="fiseha-input h-8 text-xs font-mono bg-white"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* HCB Prices (0 = hide), Transport, Delivery Location & Section 5 Controls */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+              <div className={`${agSection5CustomEnabled ? "lg:col-span-7" : "lg:col-span-12"} space-y-3`}>
+                {/* Row 1: HCB Prices */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div>
+                    <label className="fiseha-label">HCB 10 Price (0=hide)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="0 = hide"
+                      value={agPrice10}
+                      onChange={(e) => setAgPrice10(e.target.value)}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">HCB 15 Price (0=hide)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="0 = hide"
+                      value={agPrice15}
+                      onChange={(e) => setAgPrice15(e.target.value)}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">HCB 20 Price (0=hide)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="0 = hide"
+                      value={agPrice20}
+                      onChange={(e) => setAgPrice20(e.target.value)}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">HCB 24 Price (0=hide)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="0 = hide"
+                      value={agPrice24}
+                      onChange={(e) => setAgPrice24(e.target.value)}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                  </div>
+                </div>
+
+                {/* Row 2: Transport, Delivery Location, Block Qty, Payment Term Dropdown & Section 5 Checkbox */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-4 space-y-1.5">
+                    <span className="fiseha-label m-0">የማጓጓዣ ሁኔታ (Transport)</span>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1">
+                      <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={agTransportIncluded}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAgTransportIncluded(checked);
+                            if (checked) setAgTransportExcluded(false);
+                          }}
+                          className="rounded border-slate-400"
+                        />
+                        <span>ማጓጓዣ ተካትቷል።</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={agTransportExcluded}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAgTransportExcluded(checked);
+                            if (checked) setAgTransportIncluded(false);
+                          }}
+                          className="rounded border-slate-400"
+                        />
+                        <span>ማጓጓዣ አልተካተተም።</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="sm:col-span-3 space-y-1.5">
+                    <label className="fiseha-label">የመረከቢያ ቦታ (Delivery Location)</label>
+                    <input
+                      type="text"
+                      placeholder="ቦታ..."
+                      value={agDeliveryLocation}
+                      onChange={(e) => setAgDeliveryLocation(e.target.value)}
+                      className="fiseha-input text-xs bg-white"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <label className="fiseha-label">ብዛት (Sec 5)</label>
+                    <input
+                      type="text"
+                      placeholder="____"
+                      value={agPaymentBlockQty}
+                      onChange={(e) => setAgPaymentBlockQty(e.target.value)}
+                      disabled={agSection5CustomEnabled}
+                      className="fiseha-input font-mono font-bold text-xs disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 space-y-1.5">
+                    <label className="fiseha-label">የክፍያ ጊዜ (Sec 5)</label>
+                    <div className="flex gap-1">
+                      <select
+                        value={agPaymentTermOption}
+                        onChange={(e) => setAgPaymentTermOption(e.target.value)}
+                        disabled={agSection5CustomEnabled}
+                        className="fiseha-input text-xs font-semibold flex-1 bg-white disabled:opacity-50"
+                      >
+                        <option value="1 month">1 ወር ባልበለጠ</option>
+                        <option value="1 week">1 ሳምንት</option>
+                        <option value="15 days">15 ቀናት</option>
+                        <option value="20 days">20 ቀናት</option>
+                        <option value="custom">ሌላ (ጻፍ)</option>
+                      </select>
+                      {agPaymentTermOption === "custom" && !agSection5CustomEnabled && (
+                        <input
+                          type="text"
+                          value={agPaymentTermCustom}
+                          onChange={(e) => setAgPaymentTermCustom(e.target.value)}
+                          placeholder="ጻፍ..."
+                          className="fiseha-input text-xs flex-1 bg-white font-semibold"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Section 5 Custom Full Paragraph Toggle */}
+                <div className="pt-1">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-950 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={agSection5CustomEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAgSection5CustomEnabled(checked);
+                        if (checked && !agSection5CustomText.trim()) {
+                          const qty = agPaymentBlockQty.trim() || "________";
+                          const termText =
+                            agPaymentTermOption === "1 week"
+                              ? "በ1 ሳምንት ጊዜ ውስጥ"
+                              : agPaymentTermOption === "15 days"
+                              ? "በ15 ቀናት ጊዜ ውስጥ"
+                              : agPaymentTermOption === "20 days"
+                              ? "በ20 ቀናት ጊዜ ውስጥ"
+                              : agPaymentTermOption === "custom"
+                              ? agPaymentTermCustom.trim() || "____________________ ጊዜ ውስጥ"
+                              : "ከ1 ወር ባልበለጠ ጊዜ ውስጥ";
+                          setAgSection5CustomText(
+                            `አቅራቢው ${qty} ብዛት ያለው ብሎኬት አቅርቦ ህጋዊ ደረሰኝ ካቀረበ በኋላ ገዢው ክፍያውን ${termText} ይፈጽማል።\n\nተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።`
+                          );
+                        }
+                      }}
+                      className="rounded border-slate-400"
+                    />
+                    <span>ክፍል 5 ሙሉ አንቀጽ በራሴ ጻፍ (Custom Section 5 Paragraph)</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Right Column: Large Editable Textarea for Section 5 (placed right of HCB prices & delivery location when checked) */}
+              {agSection5CustomEnabled && (
+                <div className="lg:col-span-5 flex flex-col space-y-1.5">
+                  <label className="fiseha-label">
+                    የክፍል 5 ሙሉ አንቀጽ (Section 5 Full Paragraph)
+                  </label>
+                  <textarea
+                    rows={6}
+                    value={agSection5CustomText}
+                    onChange={(e) => setAgSection5CustomText(e.target.value)}
+                    placeholder="የክፍል 5 ሙሉ አንቀጽ እዚህ ይጻፉ..."
+                    className="fiseha-input text-xs bg-white font-semibold w-full flex-1 min-h-[135px] leading-relaxed p-2.5 resize-y"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Live A4 Agreement Sheet Preview */}
+          <div className="rounded border border-slate-300 bg-slate-200 p-4 sm:p-6 overflow-x-auto">
+            <SupplyAgreementSheet
+              contractNo={agContractNo}
+              dateISO={agDate}
+              supplierName={agSupplierName}
+              supplierAddress={agSupplierAddress}
+              supplierCity={agSupplierCity}
+              supplierWoreda={agSupplierWoreda}
+              supplierHouseNo={agSupplierHouseNo}
+              supplierTin={agSupplierTin}
+              supplierPhone={agSupplierPhone}
+              customerName={agCustomerName}
+              customerAddress={agCustomerAddress}
+              customerCity={agCustomerCity}
+              customerWoreda={agCustomerWoreda}
+              customerHouseNo={agCustomerHouseNo}
+              customerTin={agCustomerTin}
+              customerPhone={agCustomerPhone}
+              priceHcb10={agPrice10}
+              priceHcb15={agPrice15}
+              priceHcb20={agPrice20}
+              priceHcb24={agPrice24}
+              transportIncluded={agTransportIncluded}
+              transportExcluded={agTransportExcluded}
+              paymentBlockQty={agPaymentBlockQty}
+              paymentTermOption={agPaymentTermOption}
+              paymentTermCustom={agPaymentTermCustom}
+              deliveryLocation={agDeliveryLocation}
+              section5CustomEnabled={agSection5CustomEnabled}
+              section5CustomText={agSection5CustomText}
+            />
+          </div>
+
+          {/* Saved Agreements List */}
+          {agreements.length > 0 && (
+            <div className="fiseha-card overflow-hidden">
+              <div className="px-4 py-3 border-b border-border bg-slate-50/70 flex items-center justify-between">
+                <h3 className="text-xs font-black uppercase tracking-wider text-foreground">
+                  Saved Supply Agreements ({agreements.length})
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border bg-slate-50/50 text-[11px] uppercase text-muted-foreground font-semibold">
+                      <th className="px-3 py-2 text-left">Contract #</th>
+                      <th className="px-3 py-2 text-left">Date</th>
+                      <th className="px-3 py-2 text-left">Customer (ገዢ)</th>
+                      <th className="px-3 py-2 text-left">Prices (10 / 15 / 20 / 24)</th>
+                      <th className="px-3 py-2 text-left">Transport</th>
+                      <th className="px-3 py-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
+                    {agreements.map((ag) => (
+                      <tr key={ag.id} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                          {ag.contract_no}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap font-semibold">
+                          {formatLetterDate(ag.date, "am")}
+                        </td>
+                        <td className="px-3 py-2.5 font-bold">
+                          {ag.customer_name || "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-[11px]">
+                          {[ag.price_hcb_10 || "-", ag.price_hcb_15 || "-", ag.price_hcb_20 || "-", ag.price_hcb_24 || "-"].join(" / ")}
+                        </td>
+                        <td className="px-3 py-2.5 text-[11px]">
+                          {ag.transport_included
+                            ? "ተካትቷል (Included)"
+                            : ag.transport_excluded
+                            ? "አልተካተተም (Excluded)"
+                            : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPrintingAgreement(ag)}
+                              className="px-2 py-1 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
+                            >
+                              Print
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleLoadAgreement(ag)}
+                              className="px-2 py-1 rounded border border-border text-xs font-bold text-foreground hover:bg-slate-100 cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteAgreementId(ag.id)}
+                              className="px-2 py-1 rounded border border-border text-xs font-bold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Create / Edit Official Letter Modal */}
       {modalOpen && (
@@ -552,6 +1422,47 @@ export function OfficialLettersView() {
             </div>
 
             <div className="p-4 overflow-y-auto space-y-4 text-xs">
+              {/* Quick Letter Templates (Amharic & English) + Blank Letterhead */}
+              <div className="p-3 rounded border border-slate-300 bg-slate-50 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+                    {isAm ? "ፈጣን የደብዳቤ ናሙናዎች (Quick Templates)" : "Quick Letter Templates"}
+                  </span>
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    {isAm ? "አማርኛ / English ይምረጡ" : "Fills in active language"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {OFFICIAL_LETTER_TEMPLATES.map((tpl) => {
+                    const isSelected = activeTemplateId === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => handleApplyTemplate(tpl.id)}
+                        className={`px-2.5 py-1 rounded border text-[11px] font-bold transition cursor-pointer ${
+                          isSelected
+                            ? "bg-slate-900 text-white border-slate-900"
+                            : "bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                        }`}
+                      >
+                        {isAm ? tpl.labelAm : tpl.labelEn}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeLetterModal();
+                      handleOpenBlankLetterhead(language, refNo, letterDate);
+                    }}
+                    className="px-2.5 py-1 rounded border border-slate-900 bg-white text-slate-900 hover:bg-slate-900 hover:text-white text-[11px] font-bold transition cursor-pointer"
+                  >
+                    {isAm ? "ባዶ ደብዳቤ (መ.ቁ እና ቀን ብቻ)" : "Blank Letterhead (Ref # & Date Only)"}
+                  </button>
+                </div>
+              </div>
+
               {/* Ref No, Date, Font Size */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
@@ -737,7 +1648,15 @@ export function OfficialLettersView() {
         />
       )}
 
-      {/* Delete Confirmation */}
+      {/* Printable Supply Agreement Modal */}
+      {printingAgreement && (
+        <SupplyAgreementModal
+          agreement={printingAgreement}
+          onClose={() => setPrintingAgreement(null)}
+        />
+      )}
+
+      {/* Delete Letter Confirmation */}
       <ConfirmDialog
         open={Boolean(deleteId)}
         onOpenChange={(open) => !open && setDeleteId(null)}
@@ -748,6 +1667,24 @@ export function OfficialLettersView() {
             setLetters((prev) => prev.filter((l) => l.id !== deleteId));
             notifySuccess("Official letter deleted.");
             setDeleteId(null);
+          }
+        }}
+      />
+
+      {/* Delete Agreement Confirmation */}
+      <ConfirmDialog
+        open={Boolean(deleteAgreementId)}
+        onOpenChange={(open) => !open && setDeleteAgreementId(null)}
+        title="Delete Supply Agreement?"
+        description="Are you sure you want to delete this saved supply agreement?"
+        onConfirm={() => {
+          if (deleteAgreementId) {
+            setAgreements((prev) => prev.filter((a) => a.id !== deleteAgreementId));
+            if (agEditingId === deleteAgreementId) {
+              setAgEditingId(null);
+            }
+            notifySuccess("Supply agreement deleted.");
+            setDeleteAgreementId(null);
           }
         }}
       />

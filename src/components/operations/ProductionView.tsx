@@ -15,6 +15,7 @@ import {
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function ProductionView() {
   const {
@@ -37,6 +38,7 @@ export function ProductionView() {
   const [search, setSearch] = useState("");
   const [filterMachine, setFilterMachine] = useState<string>("all");
   const [filterHcb, setFilterHcb] = useState<string>("all");
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
   // Form state (No prefilled values)
   const [formData, setFormData] = useState<{
@@ -52,8 +54,8 @@ export function ProductionView() {
     () =>
       initialDraft?.data?.formData || {
         date: todayISO(),
-        machine_id: machines[0]?.id || "",
-        hcb_type_id: hcbTypes[0]?.id || "",
+        machine_id: "",
+        hcb_type_id: "",
         cement_bags_used: "" as unknown as number,
         panels_per_cement_bag: "" as unknown as number,
         blocks_per_panel: "" as unknown as number,
@@ -63,6 +65,60 @@ export function ProductionView() {
   );
 
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [quickBrokenOpen, setQuickBrokenOpen] = useState(false);
+  const [quickBrokenData, setQuickBrokenData] = useState({
+    date: todayISO(),
+    machine_id: "",
+    hcb_type_id: "",
+    broken_blocks: "" as unknown as number,
+    notes: "Broken HCB recording",
+  });
+  const [quickBrokenError, setQuickBrokenError] = useState<string | null>(null);
+
+  const handleOpenQuickBroken = () => {
+    setQuickBrokenData({
+      date: todayISO(),
+      machine_id: machines[0]?.id || "",
+      hcb_type_id: hcbTypes[0]?.id || "",
+      broken_blocks: "" as unknown as number,
+      notes: "Broken HCB recording",
+    });
+    setQuickBrokenError(null);
+    setQuickBrokenOpen(true);
+  };
+
+  const handleSaveQuickBroken = (e: React.FormEvent) => {
+    e.preventDefault();
+    setQuickBrokenError(null);
+    if (!quickBrokenData.machine_id) {
+      setQuickBrokenError("Please select a Machine.");
+      return;
+    }
+    if (!quickBrokenData.hcb_type_id) {
+      setQuickBrokenError("Please select an HCB Type.");
+      return;
+    }
+    const brokenQty = Number(quickBrokenData.broken_blocks);
+    if (!brokenQty || brokenQty <= 0) {
+      setQuickBrokenError("Please enter valid broken blocks quantity.");
+      return;
+    }
+
+    const ok = createProduction({
+      date: quickBrokenData.date,
+      machine_id: quickBrokenData.machine_id,
+      hcb_type_id: quickBrokenData.hcb_type_id,
+      cement_bags_used: 0,
+      panels_per_cement_bag: 0,
+      blocks_per_panel: 4,
+      broken_blocks: brokenQty,
+      notes: quickBrokenData.notes,
+    });
+    if (ok) {
+      setQuickBrokenOpen(false);
+    }
+  };
 
   React.useEffect(() => {
     const handleHydrated = () => {
@@ -118,20 +174,22 @@ export function ProductionView() {
     setFormData((prev) => ({
       ...prev,
       hcb_type_id: typeId,
-      blocks_per_panel: selectedType ? selectedType.blocks_per_panel : prev.blocks_per_panel,
+      blocks_per_panel: selectedType ? selectedType.blocks_per_panel : ("" as unknown as number),
+      panels_per_cement_bag: selectedType
+        ? (selectedType.panels_per_cement_bag ?? 15)
+        : ("" as unknown as number),
     }));
   };
 
   const handleOpenAdd = () => {
     setEditingRecord(null);
-    const defaultHcb = hcbTypes[0];
     setFormData({
       date: todayISO(),
-      machine_id: machines[0]?.id || "",
-      hcb_type_id: defaultHcb?.id || "",
+      machine_id: "",
+      hcb_type_id: "",
       cement_bags_used: "" as unknown as number,
-      panels_per_cement_bag: 15,
-      blocks_per_panel: defaultHcb ? defaultHcb.blocks_per_panel : 4,
+      panels_per_cement_bag: "" as unknown as number,
+      blocks_per_panel: "" as unknown as number,
       broken_blocks: "" as unknown as number,
       notes: "",
     });
@@ -162,6 +220,16 @@ export function ProductionView() {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+
+    if (!formData.machine_id) {
+      setFormError("Please select a Machine.");
+      return;
+    }
+
+    if (!formData.hcb_type_id) {
+      setFormError("Please select an HCB Type.");
+      return;
+    }
 
     const cementUsed = Number(formData.cement_bags_used);
     if (!cementUsed || cementUsed <= 0) {
@@ -226,12 +294,8 @@ export function ProductionView() {
         }
         return true;
       })
-      .sort((a, b) => {
-        const dDiff = (b.date || "").localeCompare(a.date || "");
-        if (dDiff !== 0) return dDiff;
-        return (b.created_at || "").localeCompare(a.created_at || "");
-      });
-  }, [productions, filterMachine, filterHcb, search, machines, hcbTypes]);
+      .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at));
+  }, [productions, filterMachine, filterHcb, search, machines, hcbTypes, dateSortOrder]);
 
   // Weekly totals map keyed by Sunday ISO date
   const weeklyStatsMap = useMemo(() => {
@@ -271,7 +335,7 @@ export function ProductionView() {
 
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [search, filterMachine, filterHcb]);
+  }, [search, filterMachine, filterHcb, dateSortOrder]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paginatedProductions = useMemo(() => {
@@ -285,9 +349,20 @@ export function ProductionView() {
         title="Production Records"
         subtitle="Manage daily casting shifts, panel yields, and finished good block additions"
         actions={
-          <Button onClick={handleOpenAdd}>
-            + New Production
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleOpenQuickBroken}
+              className="whitespace-nowrap shrink-0"
+            >
+              + Quick Broken HCB
+            </Button>
+            <Button onClick={handleOpenAdd}>
+              + New Production
+            </Button>
+          </div>
         }
       />
 
@@ -303,7 +378,7 @@ export function ProductionView() {
           />
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <select
             value={filterMachine}
             onChange={(e) => setFilterMachine(e.target.value)}
@@ -328,6 +403,15 @@ export function ProductionView() {
                 {t.code}
               </option>
             ))}
+          </select>
+
+          <select
+            value={dateSortOrder}
+            onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+            className="fiseha-input h-9 text-xs w-full sm:w-36"
+          >
+            <option value="desc">Newest First</option>
+            <option value="asc">Oldest First</option>
           </select>
         </div>
       </div>
@@ -595,12 +679,14 @@ export function ProductionView() {
                 />
 
                 <div>
-                  <label className="fiseha-label">Machine</label>
+                  <label className="fiseha-label">Machine *</label>
                   <select
+                    required
                     value={formData.machine_id}
                     onChange={(e) => setFormData({ ...formData, machine_id: e.target.value })}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select Machine --</option>
                     {machines.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.code} - {m.name}
@@ -614,10 +700,12 @@ export function ProductionView() {
                 <div>
                   <label className="fiseha-label">HCB Type</label>
                   <select
+                    required
                     value={formData.hcb_type_id}
                     onChange={(e) => handleHcbTypeChange(e.target.value)}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select HCB Type --</option>
                     {hcbTypes.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.code}
@@ -723,6 +811,114 @@ export function ProductionView() {
                 </Button>
                 <Button type="submit">
                   {editingRecord ? "Update Record" : "Confirm & Cast Blocks"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Broken HCB Modal */}
+      {quickBrokenOpen && (
+        <div className="fixed inset-0 z-[65] overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-4 bg-black/50">
+          <div className="glass-popup w-full max-w-md my-auto max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded p-5 sm:p-6 pb-8 sm:pb-6 border border-slate-400">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-300">
+              <h3 className="text-base font-black text-foreground uppercase tracking-tight">
+                Quick Broken HCB Entry
+              </h3>
+              <button
+                type="button"
+                onClick={() => setQuickBrokenOpen(false)}
+                className="px-2 py-1 rounded border border-slate-300 text-xs font-bold text-foreground hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <p className="text-xs text-muted-foreground mt-2">
+              Record broken blocks by HCB type directly without deducting cement stock.
+            </p>
+
+            <form onSubmit={handleSaveQuickBroken} className="mt-3 space-y-3.5">
+              <EthiopianDateInput
+                label="Date"
+                required
+                value={quickBrokenData.date}
+                onChange={(d) => setQuickBrokenData({ ...quickBrokenData, date: d })}
+              />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="fiseha-label">Machine *</label>
+                  <select
+                    required
+                    value={quickBrokenData.machine_id}
+                    onChange={(e) => setQuickBrokenData({ ...quickBrokenData, machine_id: e.target.value })}
+                    className="fiseha-input text-xs"
+                  >
+                    <option value="">-- Machine --</option>
+                    {machines.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.code} - {m.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="fiseha-label">HCB Type *</label>
+                  <select
+                    required
+                    value={quickBrokenData.hcb_type_id}
+                    onChange={(e) => setQuickBrokenData({ ...quickBrokenData, hcb_type_id: e.target.value })}
+                    className="fiseha-input text-xs"
+                  >
+                    <option value="">-- HCB Type --</option>
+                    {hcbTypes.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.code} - {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="fiseha-label">Broken Blocks Quantity *</label>
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  placeholder="e.g. 25"
+                  value={quickBrokenData.broken_blocks ?? ""}
+                  onChange={(e) => setQuickBrokenData({ ...quickBrokenData, broken_blocks: e.target.value as any })}
+                  className="fiseha-input"
+                />
+              </div>
+
+              <div>
+                <label className="fiseha-label">Notes</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Curing damage / handling breakage"
+                  value={quickBrokenData.notes}
+                  onChange={(e) => setQuickBrokenData({ ...quickBrokenData, notes: e.target.value })}
+                  className="fiseha-input text-xs"
+                />
+              </div>
+
+              {quickBrokenError && (
+                <div className="rounded-xl bg-red-100 dark:bg-red-950/80 p-3 text-xs font-semibold text-red-700 dark:text-red-300 border border-red-300">
+                  {quickBrokenError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-white/20 dark:border-white/10">
+                <Button type="button" variant="outline" onClick={() => setQuickBrokenOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit">
+                  Save Broken HCB
                 </Button>
               </div>
             </form>

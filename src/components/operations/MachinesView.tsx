@@ -13,10 +13,19 @@ export function MachinesView() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingMachine, setEditingMachine] = useState<Machine | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Machine | null>(null);
-  const [formData, setFormData] = useState({
+  const [formData, setFormData] = useState<{
+    code: string;
+    name: string;
+    status: "active" | "maintenance" | "idle" | "";
+    operator_name: string;
+    machine_operator_rate: number;
+    mixer_operator_name: string;
+    mixer_operator_rate: number;
+    notes: string;
+  }>({
     code: "",
     name: "",
-    status: "active" as "active" | "maintenance" | "idle",
+    status: "",
     operator_name: "",
     machine_operator_rate: "" as unknown as number,
     mixer_operator_name: "",
@@ -29,7 +38,7 @@ export function MachinesView() {
     setFormData({
       code: `M${machines.length + 1}`,
       name: "",
-      status: "active",
+      status: "",
       operator_name: "",
       machine_operator_rate: "" as unknown as number,
       mixer_operator_name: "",
@@ -58,12 +67,17 @@ export function MachinesView() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name.trim() || !formData.code.trim()) return;
+    if (!formData.name.trim() || !formData.code.trim() || !formData.status) return;
+
+    const payload = {
+      ...formData,
+      status: formData.status,
+    };
 
     if (editingMachine) {
-      updateMachine(editingMachine.id, formData);
+      updateMachine(editingMachine.id, payload);
     } else {
-      addMachine(formData);
+      addMachine(payload);
     }
     setModalOpen(false);
   };
@@ -217,12 +231,14 @@ export function MachinesView() {
                   />
                 </div>
                 <div>
-                  <label className="fiseha-label">Status</label>
+                  <label className="fiseha-label">Status *</label>
                   <select
+                    required
                     value={formData.status}
-                    onChange={(e) => setFormData({ ...formData, status: e.target.value as "active" | "maintenance" | "idle" })}
+                    onChange={(e) => setFormData({ ...formData, status: e.target.value as "active" | "maintenance" | "idle" | "" })}
                     className="fiseha-input"
                   >
+                    <option value="">-- Select Status --</option>
                     <option value="active">Active</option>
                     <option value="maintenance">Maintenance</option>
                     <option value="idle">Idle</option>

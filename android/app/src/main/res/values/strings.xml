@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Fiseha Birhane</string>
+    <string name="title_activity_main">Fiseha Birhane</string>
+    <string name="package_name">com.fiseha.manufacturing</string>
+    <string name="custom_url_scheme">com.fiseha.manufacturing</string>
+</resources>

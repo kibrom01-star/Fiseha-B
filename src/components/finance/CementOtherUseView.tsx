@@ -14,6 +14,7 @@ import {
   loadDraft,
   saveDraft,
 } from "../../lib/draftStorage";
+import { sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
 
 const PURPOSES = [
   "Maintenance / Foundation",
@@ -37,15 +38,21 @@ export function CementOtherUseView() {
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialCementDraft?.isOpen));
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialCementDraft?.isOpen));
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
 
-  const defaultMachineId = machines[0]?.id || "m-1";
-
-  const [formData, setFormData] = useState(() =>
+  const [formData, setFormData] = useState<{
+    date: string;
+    machine_id: string;
+    quantity_bags: number;
+    purpose: CementOtherUse["purpose"] | "";
+    responsible_person: string;
+    notes: string;
+  }>(() =>
     initialCementDraft?.data?.formData || {
       date: todayISO(),
-      machine_id: defaultMachineId,
+      machine_id: "",
       quantity_bags: "" as unknown as number,
-      purpose: "Maintenance / Foundation" as CementOtherUse["purpose"],
+      purpose: "",
       responsible_person: "",
       notes: "",
     }
@@ -98,9 +105,9 @@ export function CementOtherUseView() {
     setDraftRecovered(false);
     setFormData({
       date: todayISO(),
-      machine_id: machines[0]?.id || "m-1",
+      machine_id: "",
       quantity_bags: "" as unknown as number,
-      purpose: "Maintenance / Foundation",
+      purpose: "",
       responsible_person: "",
       notes: "",
     });
@@ -111,6 +118,14 @@ export function CementOtherUseView() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.machine_id) {
+      notifyError("Please select a Machine Line.");
+      return;
+    }
+    if (!formData.purpose) {
+      notifyError("Please select a Purpose / Allocation.");
+      return;
+    }
     if (Number(formData.quantity_bags) <= 0 || !formData.responsible_person.trim()) return;
 
     if (Number(formData.quantity_bags) > cementStockBags) {
@@ -130,6 +145,11 @@ export function CementOtherUseView() {
   };
 
   const totalOtherBags = cementOtherUses.reduce((acc: number, u: CementOtherUse) => acc + u.quantity_bags, 0);
+
+  const sortedUses = useMemo(
+    () => sortByDateOrder(cementOtherUses, (u) => u.date, dateSortOrder, (u) => u.created_at),
+    [cementOtherUses, dateSortOrder]
+  );
 
   return (
     <div className="space-y-5">
@@ -191,6 +211,22 @@ export function CementOtherUseView() {
         />
       ) : (
         <div className="fiseha-card overflow-hidden">
+          <div className="p-3.5 border-b border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <h3 className="text-xs sm:text-sm font-bold text-foreground">
+              Auxiliary Cement Usage History ({sortedUses.length})
+            </h3>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">Date:</span>
+              <select
+                value={dateSortOrder}
+                onChange={(e) => setDateSortOrder(e.target.value as DateSortOrder)}
+                className="fiseha-input h-8 text-xs w-36"
+              >
+                <option value="desc">Newest First</option>
+                <option value="asc">Oldest First</option>
+              </select>
+            </div>
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -205,7 +241,7 @@ export function CementOtherUseView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/60">
-                {cementOtherUses.map((u: CementOtherUse) => {
+                {sortedUses.map((u: CementOtherUse) => {
                   const loc = getMachineLabel(u.machine_id);
                   return (
                     <tr key={u.id} className="hover:bg-white/40 dark:hover:bg-white/5 transition">
@@ -327,12 +363,14 @@ export function CementOtherUseView() {
               </div>
 
               <div>
-                <label className="fiseha-label">Purpose / Allocation</label>
+                <label className="fiseha-label">Purpose / Allocation *</label>
                 <select
+                  required
                   value={formData.purpose}
-                  onChange={(e) => setFormData({ ...formData, purpose: e.target.value as CementOtherUse["purpose"] })}
+                  onChange={(e) => setFormData({ ...formData, purpose: e.target.value as CementOtherUse["purpose"] | "" })}
                   className="fiseha-input"
                 >
+                  <option value="">-- Select Purpose --</option>
                   {PURPOSES.map((p) => (
                     <option key={p} value={p}>{p}</option>
                   ))}
