@@ -7,6 +7,7 @@ export const FISEHA_DRAFTS_HYDRATED_EVENT = "fiseha-drafts-hydrated";
 export const KV_MIRROR_KEYS = [
   "fiseha_proforma_invoices_v1",
   "fiseha_official_letters_v1",
+  "fiseha_supply_agreements_v1",
   "fiseha_pumice_saved_vendors_v1",
   "fiseha_price_calculator_history",
   "fiseha_loaded_by_history_v1",
@@ -165,6 +166,30 @@ export function clearDraft(key: DraftKey) {
   if (!(key in map)) return;
   delete map[key];
   writeDraftMap(map, true);
+}
+
+export function clearAllDrafts(storage?: { removeItem(key: string): void } | null) {
+  pendingDraftsForSqlite = null;
+  if (sqliteSyncTimer) {
+    clearTimeout(sqliteSyncTimer);
+    sqliteSyncTimer = null;
+  }
+
+  const targetStorage = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+  if (targetStorage) {
+    try {
+      targetStorage.removeItem(FORM_DRAFTS_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(FISEHA_DRAFTS_CHANGED_EVENT));
+    window.dispatchEvent(new CustomEvent(FISEHA_DRAFTS_HYDRATED_EVENT));
+  }
+
+  flushDraftsToSqlite({});
 }
 
 export function getRecoverableModalDrafts(): DraftEnvelope<any>[] {

@@ -75,12 +75,46 @@ body {
   border-radius: 0.25rem;
 }
 
+html,
+body,
+main,
+.glass-popup,
+.print-modal-backdrop {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+main::-webkit-scrollbar,
+.glass-popup::-webkit-scrollbar,
+.print-modal-backdrop::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+html:has(.glass-popup),
+body:has(.glass-popup),
+html:has(.print-modal-backdrop),
+body:has(.print-modal-backdrop),
+html.modal-scroll-locked,
+body.modal-scroll-locked {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
+
 .glass-popup {
   background-color: #ffffff;
   border: 1px solid #94a3b8;
   border-radius: 0.25rem;
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.print-modal-backdrop {
+  overscroll-behavior: contain;
 }
 
 .glass-dock {
@@ -123,6 +157,7 @@ body {
   padding: 0 0.625rem;
   font-size: 0.8125rem;
   background-color: #ffffff;
+  text-transform: capitalize;
 }
 
 @media (max-width: 639px) {

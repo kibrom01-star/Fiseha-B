@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Brand } from "../common/Brand";
 import { PWAInstallButton, OfflineIndicator } from "../common/PWAInstallButton";
 import { KeyboardShortcutsModal } from "../common/KeyboardShortcutsModal";
 import { FloatingCalculator } from "../common/FloatingCalculator";
+import { GlobalSearchModal } from "../common/GlobalSearchModal";
 import { useData } from "../../context/DataContext";
 import { cn, formatDateWithDay, todayISO } from "../../lib/format";
 import { getCompanyPrintDetails } from "../../lib/constants";
@@ -47,10 +48,13 @@ const ROUTE_TITLES: Record<string, string> = {
   "/pumice-purchase": "Pumice Purchase",
   "/material-stock": "Material Stock",
   "/expenses": "Expenses",
+  "/receipts-payments": "Rec & Pay",
+  "/tax-ledger": "Tax & VAT Ledger",
   "/cement-other-use": "Cement Other Use",
   "/labour-payment": "Labour Payment",
   "/labour-rates": "Labour & Wages",
   "/reports": "Reports",
+  "/bank-statement": "Bank Statement",
   "/price-calculator": "Price Calculator",
   "/settings": "Settings",
 };
@@ -75,7 +79,10 @@ export function Layout({ children }: LayoutProps) {
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [alertFilter, setAlertFilter] = useState<"all" | "stock" | "credit">("all");
+  const mainSwipeStartRef = useRef<{ x: number; y: number; insideScroller: boolean } | null>(null);
+  const drawerSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const {
     company,
     cementStockBags,
@@ -193,6 +200,11 @@ export function Layout({ children }: LayoutProps) {
       // Escape -> Close topmost dialog/panel (unless autocomplete dropdown is open)
       if (e.key === "Escape") {
         if (document.querySelector('[role="listbox"]')) return;
+        if (globalSearchOpen) {
+          e.preventDefault();
+          setGlobalSearchOpen(false);
+          return;
+        }
         if (shortcutsOpen) {
           e.preventDefault();
           setShortcutsOpen(false);
@@ -230,6 +242,7 @@ export function Layout({ children }: LayoutProps) {
         (!editable && !e.altKey && !e.ctrlKey && !e.metaKey && e.key === "?")
       ) {
         e.preventDefault();
+        setGlobalSearchOpen(false);
         setAlertsOpen(false);
         setDrawerOpen(false);
         setShortcutsOpen((prev) => !prev);
@@ -239,9 +252,17 @@ export function Layout({ children }: LayoutProps) {
       const searchBinding = getShortcutById("action.search");
       if (
         (searchBinding && matchesShortcutCombo(e, searchBinding.combo, editable)) ||
-        ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyK" || e.key.toLowerCase() === "k")) ||
-        (!editable && !e.altKey && !e.ctrlKey && !e.metaKey && e.key === "/")
+        ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyK" || e.key.toLowerCase() === "k"))
       ) {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        setAlertsOpen(false);
+        setDrawerOpen(false);
+        setGlobalSearchOpen((prev) => !prev);
+        return;
+      }
+
+      if (!editable && !e.altKey && !e.ctrlKey && !e.metaKey && e.key === "/") {
         e.preventDefault();
         focusPageSearch();
         return;
@@ -321,10 +342,10 @@ export function Layout({ children }: LayoutProps) {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [navigate, shortcutsOpen, alertsOpen, drawerOpen, shortcutBindings, getShortcutById]);
+  }, [navigate, globalSearchOpen, shortcutsOpen, alertsOpen, drawerOpen, shortcutBindings, getShortcutById]);
 
   const filteredAlerts = systemAlerts.filter((a) => {
-    if (alertFilter === "stock") return a.category === "cement" || a.category === "hcb";
+    if (alertFilter === "stock") return a.category === "cement" || a.category === "hcb" || a.category === "pumice";
     if (alertFilter === "credit") return a.category === "customer_credit" || a.category === "supplier_credit";
     return true;
   });
@@ -370,7 +391,9 @@ export function Layout({ children }: LayoutProps) {
     {
       group: "Finance",
       items: [
+        { label: "Rec & Pay", to: "/receipts-payments" },
         { label: "Expenses", to: "/expenses" },
+        { label: "Tax & VAT Ledger", to: "/tax-ledger" },
         { label: "Cement Other Use", to: "/cement-other-use" },
         { label: "Labour Payment", to: "/labour-payment" },
         { label: "Price Calculator", to: "/price-calculator" },
@@ -379,7 +402,8 @@ export function Layout({ children }: LayoutProps) {
     {
       group: "Insights",
       items: [
-        { label: "Reports", to: "/reports" },
+        { label: "Reports", to: "/reports", end: true },
+        { label: "Bank Statement", to: "/bank-statement" },
       ],
     },
     {
@@ -415,8 +439,8 @@ export function Layout({ children }: LayoutProps) {
                     )
                   }
                 >
-                  <span className="truncate text-xs font-semibold whitespace-nowrap">
-                    {item.label}
+                  <span className="flex items-center gap-1.5 truncate text-xs font-semibold whitespace-nowrap">
+                    <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge !== undefined && (
                     <span
@@ -464,6 +488,55 @@ export function Layout({ children }: LayoutProps) {
     </div>
   );
 
+  const handleMainTouchStart = (e: React.TouchEvent) => {
+    if (typeof window !== "undefined" && window.innerWidth >= 640) return;
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const targetEl = e.target instanceof HTMLElement ? e.target : null;
+    const scroller = targetEl?.closest(".overflow-x-auto") as HTMLElement | null;
+    const insideScroller = Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 4);
+    mainSwipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      insideScroller,
+    };
+  };
+
+  const handleMainTouchEnd = (e: React.TouchEvent) => {
+    if (!mainSwipeStartRef.current) return;
+    const start = mainSwipeStartRef.current;
+    mainSwipeStartRef.current = null;
+    if (e.changedTouches.length !== 1) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const fromEdge = start.x <= 56 && dx > 40 && Math.abs(dy) < 90;
+    const generalSwipe = !start.insideScroller && dx > 85 && Math.abs(dx) > Math.abs(dy) * 1.6;
+    if (fromEdge || generalSwipe) {
+      setDrawerOpen(true);
+    }
+  };
+
+  const handleDrawerTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    drawerSwipeStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+    };
+  };
+
+  const handleDrawerTouchEnd = (e: React.TouchEvent) => {
+    if (!drawerSwipeStartRef.current) return;
+    const start = drawerSwipeStartRef.current;
+    drawerSwipeStartRef.current = null;
+    if (e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (dx < -45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      setDrawerOpen(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col sm:flex-row text-foreground overflow-x-hidden w-full bg-slate-100 print:block print:min-h-0 print:h-auto print:overflow-visible print:bg-white">
       {/* Hover-to-Open Hiding Desktop Sidebar (Wide-screen workspace by default) */}
@@ -507,9 +580,23 @@ export function Layout({ children }: LayoutProps) {
         )}
       </aside>
 
+      {/* Mobile left-edge swipe rail */}
+      {!drawerOpen && (
+        <div
+          aria-hidden="true"
+          onTouchStart={handleMainTouchStart}
+          onTouchEnd={handleMainTouchEnd}
+          className="sm:hidden fixed inset-y-0 left-0 w-2.5 z-30 print:hidden"
+        />
+      )}
+
       {/* Slide-out Sidebar Drawer on mobile */}
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 flex print:hidden">
+        <div
+          className="fixed inset-0 z-50 flex print:hidden"
+          onTouchStart={handleDrawerTouchStart}
+          onTouchEnd={handleDrawerTouchEnd}
+        >
           <div
             className="fixed inset-0 bg-black/50"
             onClick={() => setDrawerOpen(false)}
@@ -533,9 +620,13 @@ export function Layout({ children }: LayoutProps) {
       )}
 
       {/* Main Content Area */}
-      <main className="flex-1 sm:pl-3.5 print:pl-0 print:m-0 print:p-0 flex flex-col min-w-0 w-full overflow-x-hidden print:block print:flex-none print:overflow-visible">
+      <main
+        onTouchStart={handleMainTouchStart}
+        onTouchEnd={handleMainTouchEnd}
+        className="flex-1 sm:pl-3.5 print:pl-0 print:m-0 print:p-0 flex flex-col min-w-0 w-full overflow-x-hidden print:block print:flex-none print:overflow-visible"
+      >
         {/* Static Header */}
-        <header className="relative z-20 w-full bg-white border-b border-slate-300 px-3 py-2 sm:px-5 flex items-center justify-between print:hidden">
+        <header className="relative z-20 w-full bg-white border-b border-slate-300 px-3 py-2 sm:px-5 flex flex-wrap items-center justify-between gap-2 print:hidden">
           {/* Left: Mobile menu button, Desktop hover-menu trigger + Current Screen Name */}
           <div className="flex items-center gap-2.5">
             <button
@@ -565,8 +656,21 @@ export function Layout({ children }: LayoutProps) {
             </div>
           </div>
 
-          {/* Right: Install Offline App, Keyboard Shortcuts & Alert Notifications Center */}
+          {/* Right: Quick Search, Install Offline App, Keyboard Shortcuts & Alert Notifications Center */}
           <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setGlobalSearchOpen(true)}
+              title="Global Quick Search (Ctrl+K)"
+              aria-label="Global Quick Search"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-50 hover:bg-slate-100 text-xs font-bold text-foreground cursor-pointer border border-slate-300"
+            >
+              <span>Search</span>
+              <kbd className="hidden sm:inline-block px-1 py-0 rounded bg-white border border-slate-300 font-mono text-[10px] text-slate-700">
+                Ctrl+K
+              </kbd>
+            </button>
+
             <PWAInstallButton />
 
             <button
@@ -630,7 +734,7 @@ export function Layout({ children }: LayoutProps) {
                         { id: "all", label: `All (${systemAlerts.length})` },
                         {
                           id: "stock",
-                          label: `Stock (${systemAlerts.filter((a) => a.category === "cement" || a.category === "hcb").length})`,
+                          label: `Stock (${systemAlerts.filter((a) => a.category === "cement" || a.category === "hcb" || a.category === "pumice").length})`,
                         },
                         {
                           id: "credit",
@@ -700,7 +804,7 @@ export function Layout({ children }: LayoutProps) {
           </div>
         </header>
 
-        <div className="flex-1 p-3 pb-8 sm:p-5 sm:pb-8 lg:p-6 w-full">
+        <div className="flex-1 p-3 pb-20 sm:p-5 sm:pb-8 lg:p-6 w-full print:block print:flex-none print:p-0">
           {/* Print-only Company Header for Printable Tables */}
           <div className="hidden print:block border-b-2 border-slate-900 pb-2.5 mb-4">
             <div className="flex items-start justify-between gap-4">
@@ -804,6 +908,101 @@ export function Layout({ children }: LayoutProps) {
           </div>
         </div>
       </main>
+      {/* Mobile Bottom Dock */}
+      <nav
+        aria-label="Mobile quick dock"
+        className="sm:hidden fixed bottom-0 inset-x-0 z-40 glass-dock border-t border-slate-300 bg-white print:hidden"
+      >
+        <div className="grid grid-cols-5 h-14 items-stretch">
+          <NavLink
+            to="/dashboard"
+            end
+            className={({ isActive }) =>
+              cn(
+                "flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-bold whitespace-nowrap px-1",
+                isActive ? "text-slate-950 bg-slate-100" : "text-slate-600 hover:text-slate-900"
+              )
+            }
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              <polyline points="9 22 9 12 15 12 15 22" />
+            </svg>
+            <span>Home</span>
+          </NavLink>
+          <NavLink
+            to="/sales"
+            className={({ isActive }) =>
+              cn(
+                "flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-bold whitespace-nowrap px-1",
+                isActive ? "text-slate-950 bg-slate-100" : "text-slate-600 hover:text-slate-900"
+              )
+            }
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="12" y1="1" x2="12" y2="23" />
+              <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" />
+            </svg>
+            <span>Sales</span>
+          </NavLink>
+          <NavLink
+            to="/production"
+            className={({ isActive }) =>
+              cn(
+                "flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-bold whitespace-nowrap px-1",
+                isActive ? "text-slate-950 bg-slate-100" : "text-slate-600 hover:text-slate-900"
+              )
+            }
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+              <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+              <line x1="12" y1="22.08" x2="12" y2="12" />
+            </svg>
+            <span>Prod</span>
+          </NavLink>
+          <NavLink
+            to="/bank-statement"
+            className={({ isActive }) =>
+              cn(
+                "flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-bold whitespace-nowrap px-1",
+                isActive ? "text-slate-950 bg-slate-100" : "text-slate-600 hover:text-slate-900"
+              )
+            }
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="3" y1="22" x2="21" y2="22" />
+              <line x1="6" y1="18" x2="6" y2="11" />
+              <line x1="10" y1="18" x2="10" y2="11" />
+              <line x1="14" y1="18" x2="14" y2="11" />
+              <line x1="18" y1="18" x2="18" y2="11" />
+              <polygon points="12 2 20 7 4 7" />
+            </svg>
+            <span>Bank</span>
+          </NavLink>
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Open full navigation menu"
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-bold whitespace-nowrap px-1 cursor-pointer",
+              drawerOpen ? "text-slate-950 bg-slate-100" : "text-slate-600 hover:text-slate-900"
+            )}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+            <span>Menu</span>
+          </button>
+        </div>
+      </nav>
+
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        onClose={() => setGlobalSearchOpen(false)}
+      />
       <KeyboardShortcutsModal
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}

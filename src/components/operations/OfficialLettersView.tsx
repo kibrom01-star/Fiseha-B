@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect } from "react";
+import { useLocation } from "react-router-dom";
 import { useData } from "../../context/DataContext";
-import type { LetterFontSize, LetterLanguage, OfficialLetter, SupplyAgreement } from "../../types";
+import type { AgreementFontSize, LetterFontSize, LetterLanguage, OfficialLetter, SupplyAgreement } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { EmptyState } from "../common/EmptyState";
@@ -16,18 +17,18 @@ import { todayISO } from "../../lib/format";
 import { notifyError, notifySuccess } from "../../lib/notify";
 import { useShortcutNew } from "../../lib/shortcuts";
 import {
+  AGREEMENT_FONT_SIZE_OPTIONS,
   LETTER_CLOSINGS,
   LETTER_FONT_SIZE_CLASSES,
   LETTER_FONT_SIZE_OPTIONS,
   LETTER_SALUTATIONS,
-  OFFICIAL_LETTERS_STORAGE_KEY,
   OFFICIAL_LETTER_TEMPLATES,
-  SUPPLY_AGREEMENTS_STORAGE_KEY,
   formatLetterDate,
   getNextAgreementContractNo,
   getNextLetterRefNo,
   mapClosingForLanguage,
   mapSalutationForLanguage,
+  normalizeAgreementFontSize,
   normalizeFontSize,
   switchRefNoLanguage,
   updateRefNoYearForDate,
@@ -40,40 +41,27 @@ import {
   FISEHA_DRAFTS_HYDRATED_EVENT,
   loadDraft,
   saveDraft,
-  saveKvMirror,
 } from "../../lib/draftStorage";
 import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
-import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
-
-function loadLetters(): OfficialLetter[] {
-  try {
-    const raw = localStorage.getItem(OFFICIAL_LETTERS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadAgreements(): SupplyAgreement[] {
-  try {
-    const raw = localStorage.getItem(SUPPLY_AGREEMENTS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
 
 export function OfficialLettersView() {
-  const { customers = [], sales = [], orders = [], company, hcbTypes = [] } = useData();
+  const location = useLocation();
+  const {
+    customers = [],
+    sales = [],
+    orders = [],
+    company,
+    hcbTypes = [],
+    officialLetters: letters,
+    setOfficialLetters: setLetters,
+    supplyAgreements: agreements,
+    setSupplyAgreements: setAgreements,
+  } = useData();
   const initialDraft = useMemo(() => loadDraft<any>("official_letter"), []);
 
-  const [activePage, setActivePage] = useState<"letters" | "agreement">("letters");
-  const [letters, setLetters] = useState<OfficialLetter[]>(() => loadLetters());
-  const [agreements, setAgreements] = useState<SupplyAgreement[]>(() => loadAgreements());
+  const [activePage, setActivePage] = useState<"letters" | "agreement">(
+    () => ((location.state as any)?.openTab === "agreement" ? "agreement" : "letters")
+  );
   const [search, setSearch] = useState("");
   const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
@@ -85,22 +73,11 @@ export function OfficialLettersView() {
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
 
   useEffect(() => {
-    try {
-      localStorage.setItem(OFFICIAL_LETTERS_STORAGE_KEY, JSON.stringify(letters));
-      saveKvMirror(OFFICIAL_LETTERS_STORAGE_KEY, letters);
-    } catch {
-      // ignore storage quota errors
+    const tab = (location.state as any)?.openTab;
+    if (tab === "agreement" || tab === "letters") {
+      setActivePage(tab);
     }
-  }, [letters]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(SUPPLY_AGREEMENTS_STORAGE_KEY, JSON.stringify(agreements));
-      saveKvMirror(SUPPLY_AGREEMENTS_STORAGE_KEY, agreements);
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [agreements]);
+  }, [location.state]);
 
   const getDefaultHcbPrice = (sizeCode: string) => {
     const match = hcbTypes.find((h) => h.code.toUpperCase().includes(sizeCode));
@@ -112,20 +89,24 @@ export function OfficialLettersView() {
     nameAm: companyNameAm,
     phone: companyPhone,
     tin: companyTin,
+    subcity: companySubcity,
+    woreda: companyWoreda,
+    houseNo: companyHouseNo,
   } = getCompanyPrintDetails(company);
   const supplierDisplayName = (companyNameAm || companyName || "ፊሰሃ ሃሎው ኮንክሪት ፋብሪካ").trim();
 
   // Agreement Page (Page 2) state - Dates & Ref are auto, supplier from settings (editable)
   const [agDate, setAgDate] = useState<string>(() => todayISO());
   const [agContractNo, setAgContractNo] = useState<string>(() =>
-    getNextAgreementContractNo(loadAgreements(), todayISO())
+    getNextAgreementContractNo(agreements, todayISO())
   );
+  const [agFontSize, setAgFontSize] = useState<AgreementFontSize>(12);
   const [agEditingId, setAgEditingId] = useState<string | null>(null);
   const [agSupplierName, setAgSupplierName] = useState<string>(() => supplierDisplayName);
   const [agSupplierAddress, setAgSupplierAddress] = useState<string>(() => (company?.address || "").trim());
-  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => (company?.city || "").trim());
-  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>("");
-  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>("");
+  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => companySubcity);
+  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>(() => companyWoreda);
+  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>(() => companyHouseNo);
   const [agSupplierTin, setAgSupplierTin] = useState<string>(() => companyTin);
   const [agSupplierPhone, setAgSupplierPhone] = useState<string>(() => companyPhone);
 
@@ -149,6 +130,26 @@ export function OfficialLettersView() {
   const [agDeliveryLocation, setAgDeliveryLocation] = useState<string>("");
   const [agSection5CustomEnabled, setAgSection5CustomEnabled] = useState<boolean>(false);
   const [agSection5CustomText, setAgSection5CustomText] = useState<string>("");
+
+  useEffect(() => {
+    if (agEditingId) return;
+    setAgSupplierName(supplierDisplayName);
+    setAgSupplierAddress((company?.address || "").trim());
+    setAgSupplierCity(companySubcity);
+    setAgSupplierWoreda(companyWoreda);
+    setAgSupplierHouseNo(companyHouseNo);
+    setAgSupplierTin(companyTin);
+    setAgSupplierPhone(companyPhone);
+  }, [
+    agEditingId,
+    supplierDisplayName,
+    company?.address,
+    companySubcity,
+    companyWoreda,
+    companyHouseNo,
+    companyTin,
+    companyPhone,
+  ]);
 
   // Editor form state
   const [language, setLanguage] = useState<LetterLanguage>(() => initialDraft?.data?.language || "am");
@@ -178,10 +179,6 @@ export function OfficialLettersView() {
 
   useEffect(() => {
     const handleHydrated = () => {
-      try {
-        const refreshed = loadLetters();
-        if (refreshed.length > 0) setLetters(refreshed);
-      } catch {}
       if (!modalOpen) {
         const d = loadDraft<any>("official_letter");
         if (d?.isOpen && d.data) {
@@ -202,15 +199,9 @@ export function OfficialLettersView() {
         }
       }
     };
-    const handleRestored = () => {
-      setLetters(loadLetters());
-      setAgreements(loadAgreements());
-    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
     return () => {
       window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
     };
   }, [modalOpen]);
 
@@ -219,11 +210,12 @@ export function OfficialLettersView() {
     setAgEditingId(null);
     setAgDate(today);
     setAgContractNo(getNextAgreementContractNo(currentAgreements, today));
+    setAgFontSize(12);
     setAgSupplierName(supplierDisplayName);
     setAgSupplierAddress((company?.address || "").trim());
-    setAgSupplierCity((company?.city || "").trim());
-    setAgSupplierWoreda("");
-    setAgSupplierHouseNo("");
+    setAgSupplierCity(companySubcity);
+    setAgSupplierWoreda(companyWoreda);
+    setAgSupplierHouseNo(companyHouseNo);
     setAgSupplierTin(companyTin);
     setAgSupplierPhone(companyPhone);
     setAgCustomerName("");
@@ -254,6 +246,7 @@ export function OfficialLettersView() {
       id: agEditingId || "agr-" + Math.random().toString(36).substring(2, 9),
       contract_no: agContractNo.trim() || getNextAgreementContractNo(agreements, agDate),
       date: agDate || todayISO(),
+      font_size: normalizeAgreementFontSize(agFontSize),
       supplier_name: agSupplierName.trim() || supplierDisplayName,
       supplier_address: agSupplierAddress.trim(),
       supplier_city: agSupplierCity.trim(),
@@ -305,11 +298,12 @@ export function OfficialLettersView() {
     setAgEditingId(ag.id);
     setAgContractNo(ag.contract_no);
     setAgDate(ag.date);
+    setAgFontSize(normalizeAgreementFontSize(ag.font_size));
     setAgSupplierName(ag.supplier_name ?? supplierDisplayName);
     setAgSupplierAddress(ag.supplier_address ?? (company?.address || "").trim());
-    setAgSupplierCity(ag.supplier_city ?? (company?.city || "").trim());
-    setAgSupplierWoreda(ag.supplier_woreda ?? "");
-    setAgSupplierHouseNo(ag.supplier_house_no ?? "");
+    setAgSupplierCity(ag.supplier_city ?? companySubcity);
+    setAgSupplierWoreda(ag.supplier_woreda ?? companyWoreda);
+    setAgSupplierHouseNo(ag.supplier_house_no ?? companyHouseNo);
     setAgSupplierTin(ag.supplier_tin ?? companyTin);
     setAgSupplierPhone(ag.supplier_phone ?? companyPhone);
     setAgCustomerName(ag.customer_name);
@@ -560,6 +554,25 @@ export function OfficialLettersView() {
     setPrintingLetter((prev) =>
       prev && prev.id === letterId ? { ...prev, font_size: nextSize } : prev
     );
+  };
+
+  const handleUpdateAgreementPreviewFontSize = (
+    agreementId: string,
+    nextSize: AgreementFontSize
+  ) => {
+    setAgreements((prev) =>
+      prev.map((a) =>
+        a.id === agreementId
+          ? { ...a, font_size: nextSize, updated_at: new Date().toISOString() }
+          : a
+      )
+    );
+    setPrintingAgreement((prev) =>
+      prev && prev.id === agreementId ? { ...prev, font_size: nextSize } : prev
+    );
+    if (agEditingId === agreementId) {
+      setAgFontSize(nextSize);
+    }
   };
 
   const filtered = useMemo(() => {
@@ -865,6 +878,20 @@ export function OfficialLettersView() {
                     className="fiseha-input h-7 w-auto text-xs font-mono bg-white"
                   />
                 </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="font-bold text-slate-700">Font Size:</label>
+                  <select
+                    value={agFontSize}
+                    onChange={(e) => setAgFontSize(normalizeAgreementFontSize(e.target.value))}
+                    className="fiseha-input h-7 w-28 text-xs font-bold bg-white"
+                  >
+                    {AGREEMENT_FONT_SIZE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -902,12 +929,12 @@ export function OfficialLettersView() {
                     />
                   </div>
                   <div>
-                    <label className="fiseha-label">ከተማ</label>
+                    <label className="fiseha-label">ክ/ከተማ (Subcity)</label>
                     <input
                       type="text"
                       value={agSupplierCity}
                       onChange={(e) => setAgSupplierCity(e.target.value)}
-                      placeholder="ከተማ..."
+                      placeholder="ክ/ከተማ..."
                       className="fiseha-input h-8 text-xs bg-white"
                     />
                   </div>
@@ -1163,13 +1190,13 @@ export function OfficialLettersView() {
                       placeholder="____"
                       value={agPaymentBlockQty}
                       onChange={(e) => setAgPaymentBlockQty(e.target.value)}
-                      disabled={agSection5CustomEnabled}
+                      disabled={agSection5CustomEnabled || agPaymentTermOption === "before_delivery"}
                       className="fiseha-input font-mono font-bold text-xs disabled:opacity-50"
                     />
                   </div>
 
                   <div className="sm:col-span-3 space-y-1.5">
-                    <label className="fiseha-label">የክፍያ ጊዜ (Sec 5)</label>
+                    <label className="fiseha-label">የክፍያ ሁኔታ (Sec 5)</label>
                     <div className="flex gap-1">
                       <select
                         value={agPaymentTermOption}
@@ -1181,6 +1208,7 @@ export function OfficialLettersView() {
                         <option value="1 week">1 ሳምንት</option>
                         <option value="15 days">15 ቀናት</option>
                         <option value="20 days">20 ቀናት</option>
+                        <option value="before_delivery">ቅድመ ክፍያ (Before Delivery)</option>
                         <option value="custom">ሌላ (ጻፍ)</option>
                       </select>
                       {agPaymentTermOption === "custom" && !agSection5CustomEnabled && (
@@ -1206,20 +1234,26 @@ export function OfficialLettersView() {
                         const checked = e.target.checked;
                         setAgSection5CustomEnabled(checked);
                         if (checked && !agSection5CustomText.trim()) {
-                          const qty = agPaymentBlockQty.trim() || "________";
-                          const termText =
-                            agPaymentTermOption === "1 week"
-                              ? "በ1 ሳምንት ጊዜ ውስጥ"
-                              : agPaymentTermOption === "15 days"
-                              ? "በ15 ቀናት ጊዜ ውስጥ"
-                              : agPaymentTermOption === "20 days"
-                              ? "በ20 ቀናት ጊዜ ውስጥ"
-                              : agPaymentTermOption === "custom"
-                              ? agPaymentTermCustom.trim() || "____________________ ጊዜ ውስጥ"
-                              : "ከ1 ወር ባልበለጠ ጊዜ ውስጥ";
-                          setAgSection5CustomText(
-                            `አቅራቢው ${qty} ብዛት ያለው ብሎኬት አቅርቦ ህጋዊ ደረሰኝ ካቀረበ በኋላ ገዢው ክፍያውን ${termText} ይፈጽማል።\n\nተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።`
-                          );
+                          if (agPaymentTermOption === "before_delivery") {
+                            setAgSection5CustomText(
+                              `ገዢው ለተጠየቀው የብሎኬት ምርት በሙሉ ክፍያውን ከመረከቡ በፊት (በቅድሚያ) ይፈጽማል። አቅራቢውም ክፍያው እንደተፈጸመ የተጠየቀውን ምርት ያቀርባል።\n\nተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።`
+                            );
+                          } else {
+                            const qty = agPaymentBlockQty.trim() || "________";
+                            const termText =
+                              agPaymentTermOption === "1 week"
+                                ? "በ1 ሳምንት ጊዜ ውስጥ"
+                                : agPaymentTermOption === "15 days"
+                                ? "በ15 ቀናት ጊዜ ውስጥ"
+                                : agPaymentTermOption === "20 days"
+                                ? "በ20 ቀናት ጊዜ ውስጥ"
+                                : agPaymentTermOption === "custom"
+                                ? agPaymentTermCustom.trim() || "____________________ ጊዜ ውስጥ"
+                                : "ከ1 ወር ባልበለጠ ጊዜ ውስጥ";
+                            setAgSection5CustomText(
+                              `አቅራቢው ${qty} ብዛት ያለው ብሎኬት አቅርቦ ህጋዊ ደረሰኝ ካቀረበ በኋላ ገዢው ክፍያውን ${termText} ይፈጽማል።\n\nተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።`
+                            );
+                          }
                         }
                       }}
                       className="rounded border-slate-400"
@@ -1252,6 +1286,7 @@ export function OfficialLettersView() {
             <SupplyAgreementSheet
               contractNo={agContractNo}
               dateISO={agDate}
+              fontSize={agFontSize}
               supplierName={agSupplierName}
               supplierAddress={agSupplierAddress}
               supplierCity={agSupplierCity}
@@ -1652,6 +1687,7 @@ export function OfficialLettersView() {
       {printingAgreement && (
         <SupplyAgreementModal
           agreement={printingAgreement}
+          onUpdateFontSize={handleUpdateAgreementPreviewFontSize}
           onClose={() => setPrintingAgreement(null)}
         />
       )}

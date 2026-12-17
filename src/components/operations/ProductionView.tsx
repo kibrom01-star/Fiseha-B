@@ -23,6 +23,7 @@ export function ProductionView() {
     createProduction,
     updateProduction,
     deleteProduction,
+    deleteProductionsBulk,
     machines,
     hcbTypes,
     cementStockBags,
@@ -35,6 +36,8 @@ export function ProductionView() {
   );
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [filterMachine, setFilterMachine] = useState<string>("all");
   const [filterHcb, setFilterHcb] = useState<string>("all");
@@ -331,7 +334,7 @@ export function ProductionView() {
 
   // Pagination for high-performance rendering on lower-spec PCs
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 25;
+  const pageSize = 50;
 
   React.useEffect(() => {
     setCurrentPage(1);
@@ -342,6 +345,37 @@ export function ProductionView() {
     const start = (currentPage - 1) * pageSize;
     return filtered.slice(start, start + pageSize);
   }, [filtered, currentPage, pageSize]);
+
+  React.useEffect(() => {
+    const validIds = new Set(productions.map((p) => p.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [productions]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const visibleIds = useMemo(
+    () => paginatedProductions.map((r) => r.id),
+    [paginatedProductions]
+  );
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedSet.has(id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      if (allVisibleSelected) {
+        const visibleSet = new Set(visibleIds);
+        return prev.filter((id) => !visibleSet.has(id));
+      }
+      const next = new Set(prev);
+      visibleIds.forEach((id) => next.add(id));
+      return Array.from(next);
+    });
+  };
 
   return (
     <div className="space-y-5">
@@ -417,6 +451,31 @@ export function ProductionView() {
       </div>
 
       {/* Production Content */}
+      {selectedIds.length > 0 && (
+        <div className="sticky top-2 z-20 rounded border border-slate-900 bg-slate-900 px-3.5 py-2.5 text-white flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-black">
+              {selectedIds.length} production {selectedIds.length === 1 ? "run" : "runs"} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="rounded border border-white/30 px-2 py-0.5 text-[11px] font-bold hover:bg-white/10 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => setBulkDeleteOpen(true)}
+            className="bg-rose-600 text-white hover:bg-rose-700"
+          >
+            Bulk Delete Selected ({selectedIds.length})
+          </Button>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <EmptyState
           title="No Production Records Found"
@@ -435,6 +494,15 @@ export function ProductionView() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-xs uppercase text-muted-foreground font-semibold">
+                    <th className="w-9 px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        aria-label="Select all production runs on page"
+                        className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                      />
+                    </th>
                     <th className="px-3 py-2.5 text-left">Date</th>
                     <th className="px-3 py-2.5 text-left">Machine</th>
                     <th className="px-3 py-2.5 text-left">HCB Type</th>
@@ -456,6 +524,7 @@ export function ProductionView() {
                       idx > 0 ? getSundayToSaturdayWeek(paginatedProductions[idx - 1].date) : null;
                     const isNewWeek = idx === 0 || prevWeek?.sundayISO !== week.sundayISO;
                     const weekStats = weeklyStatsMap.get(week.sundayISO);
+                    const isSelected = selectedSet.has(r.id);
 
                     return (
                       <React.Fragment key={r.id}>
@@ -465,7 +534,7 @@ export function ProductionView() {
                               idx > 0 ? "border-t-2 border-slate-900 dark:border-slate-300" : ""
                             }`}
                           >
-                            <td colSpan={10} className="px-3 py-1.5 text-xs">
+                            <td colSpan={11} className="px-3 py-1.5 text-xs">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-wide">
                                   Week: {week.weekLabel}
@@ -481,7 +550,16 @@ export function ProductionView() {
                             </td>
                           </tr>
                         )}
-                        <tr className="hover:bg-white/40 dark:hover:bg-white/5 transition">
+                        <tr className={`transition ${isSelected ? "bg-amber-50/70" : "hover:bg-white/40 dark:hover:bg-white/5"}`}>
+                          <td className="px-3 py-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectOne(r.id)}
+                              aria-label={`Select production run ${hcb?.code || ""} ${r.date}`}
+                              className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                            />
+                          </td>
                           <td className="px-3 py-3 whitespace-nowrap font-medium">
                             {formatDateWithDay(r.date)}
                           </td>
@@ -532,7 +610,7 @@ export function ProductionView() {
                 </tbody>
                 <tfoot>
                   <tr className="border-t-2 border-primary/20 bg-primary/5 font-bold">
-                    <td className="px-3 py-2.5" colSpan={4}>
+                    <td className="px-3 py-2.5" colSpan={5}>
                       Totals ({filtered.length} production runs)
                     </td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{formatNumber(totalCement)}</td>
@@ -584,16 +662,25 @@ export function ProductionView() {
                       )}
                     </div>
                   )}
-                  <div className="fiseha-card p-4 space-y-3">
+                  <div className={`fiseha-card p-4 space-y-3 ${selectedSet.has(r.id) ? "ring-2 ring-slate-900 bg-amber-50/40" : ""}`}>
                     <div className="flex items-start justify-between">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-black text-foreground">{hcb?.code || "HCB"}</span>
-                          <span className="rounded-full bg-blue-100 dark:bg-blue-950 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300">
-                            {machine?.code || r.machine_id}
-                          </span>
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedSet.has(r.id)}
+                          onChange={() => toggleSelectOne(r.id)}
+                          aria-label={`Select production run ${hcb?.code || ""} ${r.date}`}
+                          className="mt-1 h-4 w-4 rounded border-slate-300 cursor-pointer shrink-0"
+                        />
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-black text-foreground">{hcb?.code || "HCB"}</span>
+                            <span className="rounded-full bg-blue-100 dark:bg-blue-950 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300">
+                              {machine?.code || r.machine_id}
+                            </span>
+                          </div>
+                          <p className="text-xs text-muted-foreground mt-0.5">{formatDateWithDay(r.date)}</p>
                         </div>
-                        <p className="text-xs text-muted-foreground mt-0.5">{formatDateWithDay(r.date)}</p>
                       </div>
                       <div className="flex gap-1">
                         <button
@@ -937,6 +1024,24 @@ export function ProductionView() {
           if (deleteId) {
             deleteProduction(deleteId);
             setDeleteId(null);
+          }
+        }}
+      />
+
+      {/* Bulk Delete Confirmation */}
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => !open && setBulkDeleteOpen(false)}
+        title={`Delete ${selectedIds.length} Selected Production Records?`}
+        description="Deleting these production runs will restore used cement back into inventory and deduct the produced good blocks from stock."
+        confirmLabel={`Delete ${selectedIds.length} Records`}
+        onConfirm={() => {
+          if (selectedIds.length > 0) {
+            const ok = deleteProductionsBulk(selectedIds);
+            if (ok) {
+              setSelectedIds([]);
+              setBulkDeleteOpen(false);
+            }
           }
         }}
       />

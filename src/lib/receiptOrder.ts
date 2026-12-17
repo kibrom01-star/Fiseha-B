@@ -92,3 +92,65 @@ export function sortPaymentsAsc<T extends ReceiptCodeLike>(payments: T[], prefix
     return String(a.id || "").localeCompare(String(b.id || ""));
   });
 }
+
+export interface LabourVoucherLike {
+  voucher_no?: string | null;
+}
+
+/**
+ * Generates the next sequential labour payment voucher code starting from LP-0001.
+ * Ignores legacy 6-digit Date.now() timestamp suffixes (e.g. LP-482910) until
+ * sequential counts genuinely approach 9999.
+ */
+export function getNextLabourVoucherCode(
+  existingPayments: LabourVoucherLike[],
+  prefix: string = "LP",
+  minDigits: number = 4
+): string {
+  const safeList = Array.isArray(existingPayments) ? existingPayments.filter(Boolean) : [];
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^${escaped}[#-]?(\\d+)$`, "i");
+  const existingSet = new Set<string>();
+  let smallCount = 0;
+  let has9999 = false;
+
+  const parseNum = (raw: string | undefined | null, allowLarge: boolean): number | null => {
+    if (!raw) return null;
+    const m = String(raw).trim().match(pattern);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    if (!allowLarge && n >= 10000) return null;
+    return n;
+  };
+
+  for (const p of safeList) {
+    const raw = (p.voucher_no || "").trim();
+    if (!raw) continue;
+    existingSet.add(raw.toUpperCase());
+    const n = parseNum(raw, true);
+    if (n !== null) {
+      if (n < 10000) smallCount += 1;
+      if (n === 9999) has9999 = true;
+    }
+  }
+
+  const allowLarge = has9999 || smallCount >= 9000;
+  let maxNum = 0;
+
+  for (const p of safeList) {
+    const raw = (p.voucher_no || "").trim();
+    const n = parseNum(raw, allowLarge);
+    if (n !== null && n > maxNum) {
+      maxNum = n;
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  let candidate = `${prefix}-${String(nextNum).padStart(minDigits, "0")}`;
+  while (existingSet.has(candidate.toUpperCase())) {
+    nextNum += 1;
+    candidate = `${prefix}-${String(nextNum).padStart(minDigits, "0")}`;
+  }
+  return candidate;
+}

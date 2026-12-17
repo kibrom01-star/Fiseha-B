@@ -272,3 +272,38 @@ export function getBackupReminderStatus(params: {
     isSnoozed,
   };
 }
+
+export function clearAllBackupExtras(
+  options?: { storage?: StorageLike | null; skipMirror?: boolean }
+): void {
+  const store = resolveStorage(options?.storage);
+  const arrayKeys = [
+    BACKUP_EXTRA_STORAGE_KEYS.proformas,
+    BACKUP_EXTRA_STORAGE_KEYS.officialLetters,
+    BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements,
+    BACKUP_EXTRA_STORAGE_KEYS.savedPumiceVendors,
+    BACKUP_EXTRA_STORAGE_KEYS.priceCalculatorHistory,
+    BACKUP_EXTRA_STORAGE_KEYS.loadedByHistory,
+  ];
+  const objectKeys = [
+    BACKUP_EXTRA_STORAGE_KEYS.customShortcuts,
+  ];
+
+  if (store) {
+    for (const key of [...arrayKeys, ...objectKeys]) {
+      try {
+        store.removeItem(key);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  if (!options?.skipMirror && typeof window !== "undefined") {
+    for (const key of arrayKeys) {
+      saveKvMirror(key, []);
+    }
+    window.dispatchEvent(new CustomEvent(FISEHA_DRAFTS_HYDRATED_EVENT));
+    window.dispatchEvent(new CustomEvent(FISEHA_EXTRAS_RESTORED_EVENT, { detail: {} }));
+  }
+}

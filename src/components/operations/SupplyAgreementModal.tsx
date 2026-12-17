@@ -1,15 +1,32 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import type { SupplyAgreement } from "../../types";
+import type { AgreementFontSize, SupplyAgreement } from "../../types";
 import { SupplyAgreementSheet } from "./SupplyAgreementSheet";
-import { formatLetterDate } from "../../lib/letterUtils";
+import {
+  AGREEMENT_FONT_SIZE_OPTIONS,
+  formatLetterDate,
+  normalizeAgreementFontSize,
+} from "../../lib/letterUtils";
 
 interface SupplyAgreementModalProps {
   agreement: SupplyAgreement;
+  onUpdateFontSize?: (agreementId: string, nextSize: AgreementFontSize) => void;
   onClose: () => void;
 }
 
-export function SupplyAgreementModal({ agreement, onClose }: SupplyAgreementModalProps) {
+export function SupplyAgreementModal({
+  agreement,
+  onUpdateFontSize,
+  onClose,
+}: SupplyAgreementModalProps) {
+  const [fontSize, setFontSize] = useState<AgreementFontSize>(() =>
+    normalizeAgreementFontSize(agreement.font_size)
+  );
+
+  useEffect(() => {
+    setFontSize(normalizeAgreementFontSize(agreement.font_size));
+  }, [agreement.id, agreement.font_size]);
+
   useEffect(() => {
     document.body.classList.add("modal-print-active");
     return () => {
@@ -31,7 +48,25 @@ export function SupplyAgreementModal({ agreement, onClose }: SupplyAgreementModa
               {agreement.customer_name ? ` · ${agreement.customer_name}` : ""}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 text-xs">
+              <label className="font-bold text-slate-700">Font:</label>
+              <select
+                value={fontSize}
+                onChange={(e) => {
+                  const next = normalizeAgreementFontSize(e.target.value);
+                  setFontSize(next);
+                  onUpdateFontSize?.(agreement.id, next);
+                }}
+                className="fiseha-input h-7 w-28 text-xs font-bold bg-white"
+              >
+                {AGREEMENT_FONT_SIZE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               type="button"
               onClick={() => {
@@ -58,6 +93,7 @@ export function SupplyAgreementModal({ agreement, onClose }: SupplyAgreementModa
           <SupplyAgreementSheet
             contractNo={agreement.contract_no}
             dateISO={agreement.date}
+            fontSize={fontSize}
             supplierName={agreement.supplier_name}
             supplierAddress={agreement.supplier_address}
             supplierCity={agreement.supplier_city}

@@ -1,16 +1,30 @@
 import React, { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useData } from "../../context/DataContext";
-import { formatCurrency, formatDateWithDay, formatNumber, formatTime, getNextCustomerInvoiceNumber, getSaleNetRevenue, isoDate, todayISO } from "../../lib/format";
+import {
+  formatCurrency,
+  formatDateWithDay,
+  formatNumber,
+  formatTime,
+  getNextCustomerInvoiceNumber,
+  getNextFsNumber,
+  getSaleNetRevenue,
+  getSundayToSaturdayWeek,
+  inRange,
+  isoDate,
+  todayISO,
+} from "../../lib/format";
 import { notifySuccess, notifyError } from "../../lib/notify";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
-import { formatEthiopianDate } from "../../lib/ethiopianCalendar";
+import { ETHIOPIAN_MONTHS, formatEthiopianDate, toEthiopianDate } from "../../lib/ethiopianCalendar";
+import { getEthiopianTaxPeriodRange } from "../../lib/taxLedger";
 import { DeliveryInvoiceModal, type DeliveryInvoiceData } from "../operations/DeliveryInvoiceModal";
 import { buildOrderProgressByType, projectOrderAfterDispatch } from "../../lib/invoiceProgress";
 import { LoadedByField } from "../common/LoadedByField";
 import { getLastLoadedBy } from "../../lib/loadedByHistory";
 import { getNextTripNumber } from "../../lib/tripOrder";
 import { compareByDate } from "../../lib/dateSort";
+import { isBankPaymentMethod, isCashPaymentMethod } from "../../lib/bankAccounts";
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -32,10 +46,16 @@ export function Dashboard() {
     expenses,
     payments,
     orders,
+    manualVatSales = [],
     dispatchOrderLoad,
     labourPayments = [],
     materialPurchases = [],
   } = useData();
+
+  const suggestedFsNo = useMemo(
+    () => getNextFsNumber(sales, orders, manualVatSales),
+    [sales, orders, manualVatSales]
+  );
 
   // Current formatted date (Ethiopian Calendar main system)
   const currentDateDisplay = useMemo(() => {
@@ -44,17 +64,21 @@ export function Dashboard() {
     return `${weekday}, ${formatEthiopianDate(now, "en")}`;
   }, []);
 
-  // 1. MONTH'S REVENUE
-  const { monthRevenue, revenueChange } = useMemo(() => {
-    const now = new Date();
-    const currentYM = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-    const mSales = sales.filter((s) => s.date && s.date.startsWith(currentYM));
+  // 1. MONTH'S REVENUE (Aligned to Ethiopian Calendar Month)
+  const { monthRevenue, ecMonthLabel, prevEcMonthLabel, revenueChange } = useMemo(() => {
+    const ecNow = toEthiopianDate(new Date());
+    const currRange = getEthiopianTaxPeriodRange(ecNow.year, ecNow.month);
+    const currMonthName = ETHIOPIAN_MONTHS[ecNow.month - 1]?.nameEn || `Month ${ecNow.month}`;
+
+    const prevEcYear = ecNow.month === 1 ? ecNow.year - 1 : ecNow.year;
+    const prevEcMonth = ecNow.month === 1 ? 12 : ecNow.month - 1;
+    const prevRange = getEthiopianTaxPeriodRange(prevEcYear, prevEcMonth);
+    const prevMonthName = ETHIOPIAN_MONTHS[prevEcMonth - 1]?.nameEn || `Month ${prevEcMonth}`;
+
+    const mSales = sales.filter((s) => s.date && inRange(s.date.split("T")[0], currRange.startISO, currRange.endISO));
     const total = mSales.reduce((sum, s) => sum + getSaleNetRevenue(s), 0);
 
-    // Prior month for comparison
-    const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prevYM = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, "0")}`;
-    const prevSales = sales.filter((s) => s.date && s.date.startsWith(prevYM));
+    const prevSales = sales.filter((s) => s.date && inRange(s.date.split("T")[0], prevRange.startISO, prevRange.endISO));
     const prevTotal = prevSales.reduce((sum, s) => sum + getSaleNetRevenue(s), 0);
 
     let changePct = 0;
@@ -69,6 +93,8 @@ export function Dashboard() {
     const isUp = changePct >= 0;
     return {
       monthRevenue: total,
+      ecMonthLabel: `${currMonthName} ${ecNow.year}`,
+      prevEcMonthLabel: `${prevMonthName} ${prevEcYear}`,
       revenueChange: {
         pct: `${changePct > 0 ? "+" : ""}${changePct}%`,
         isUp,
@@ -115,29 +141,24 @@ export function Dashboard() {
     };
   }, [goodBlocksToday, productions, sevenDayTrend]);
 
-  // 3A. CASH RECEIVED THIS WEEK
+  // 3A. CASH RECEIVED THIS WEEK (Current Sun-Sat week only)
   const { cashWeekDisplay, cashChange } = useMemo(() => {
-    const trendDays =
-      sevenDayTrend && sevenDayTrend.length > 0
-        ? sevenDayTrend
-        : [{ date: "d1" }, { date: "d2" }, { date: "d3" }, { date: "d4" }, { date: "d5" }, { date: "d6" }, { date: "d7" }];
-    const weekDates = new Set(trendDays.map((d) => d.date));
-
-    const trend = trendDays.map((d) => {
-      return payments
-        .filter((p) => p.date === d.date && p.method === "Cash")
-        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-    });
+    const currentWeek = getSundayToSaturdayWeek(new Date());
+    const prevWeekAnchor = new Date(currentWeek.sunday);
+    prevWeekAnchor.setDate(prevWeekAnchor.getDate() - 7);
+    const prevWeek = getSundayToSaturdayWeek(prevWeekAnchor);
 
     const weekTotal = payments
-      .filter((p) => weekDates.has(p.date) && p.method === "Cash")
+      .filter((p) => isCashPaymentMethod(p.method) && inRange(p.date, currentWeek.sundayISO, currentWeek.saturdayISO))
       .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-    const first = trend[0] || 0;
-    const last = trend[trend.length - 1] || 0;
+    const prevWeekTotal = payments
+      .filter((p) => isCashPaymentMethod(p.method) && inRange(p.date, prevWeek.sundayISO, prevWeek.saturdayISO))
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+
     let changePct = 0;
-    if (first > 0) {
-      changePct = Number((((last - first) / first) * 100).toFixed(1));
+    if (prevWeekTotal > 0) {
+      changePct = Number((((weekTotal - prevWeekTotal) / prevWeekTotal) * 100).toFixed(1));
     } else if (weekTotal > 0) {
       changePct = 100;
     }
@@ -151,31 +172,26 @@ export function Dashboard() {
         isNeutral: changePct === 0,
       },
     };
-  }, [payments, sevenDayTrend]);
+  }, [payments]);
 
-  // 3B. TRANSFER RECEIVED THIS WEEK
+  // 3B. TRANSFER RECEIVED THIS WEEK (Current Sun-Sat week only)
   const { transferWeekDisplay, transferChange } = useMemo(() => {
-    const trendDays =
-      sevenDayTrend && sevenDayTrend.length > 0
-        ? sevenDayTrend
-        : [{ date: "d1" }, { date: "d2" }, { date: "d3" }, { date: "d4" }, { date: "d5" }, { date: "d6" }, { date: "d7" }];
-    const weekDates = new Set(trendDays.map((d) => d.date));
-
-    const trend = trendDays.map((d) => {
-      return payments
-        .filter((p) => p.date === d.date && p.method === "Transfer")
-        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-    });
+    const currentWeek = getSundayToSaturdayWeek(new Date());
+    const prevWeekAnchor = new Date(currentWeek.sunday);
+    prevWeekAnchor.setDate(prevWeekAnchor.getDate() - 7);
+    const prevWeek = getSundayToSaturdayWeek(prevWeekAnchor);
 
     const weekTotal = payments
-      .filter((p) => weekDates.has(p.date) && p.method === "Transfer")
+      .filter((p) => isBankPaymentMethod(p.method) && inRange(p.date, currentWeek.sundayISO, currentWeek.saturdayISO))
       .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-    const first = trend[0] || 0;
-    const last = trend[trend.length - 1] || 0;
+    const prevWeekTotal = payments
+      .filter((p) => isBankPaymentMethod(p.method) && inRange(p.date, prevWeek.sundayISO, prevWeek.saturdayISO))
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+
     let changePct = 0;
-    if (first > 0) {
-      changePct = Number((((last - first) / first) * 100).toFixed(1));
+    if (prevWeekTotal > 0) {
+      changePct = Number((((weekTotal - prevWeekTotal) / prevWeekTotal) * 100).toFixed(1));
     } else if (weekTotal > 0) {
       changePct = 100;
     }
@@ -189,7 +205,7 @@ export function Dashboard() {
         isNeutral: changePct === 0,
       },
     };
-  }, [payments, sevenDayTrend]);
+  }, [payments]);
 
   // 4. EXPENSES TODAY
   const { expenseTodayDisplay, expenseChange } = useMemo(() => {
@@ -348,6 +364,7 @@ export function Dashboard() {
       },
     ]);
     setDspDeliveryLocation(order.delivery_location || "");
+    setDspFsNo(order.with_vat ? (order.fs_no?.trim() || suggestedFsNo) : "");
   };
 
   const resolvedDspLines: DashboardDispatchLine[] = useMemo(() => {
@@ -458,7 +475,8 @@ export function Dashboard() {
     const nextInvoiceNo = getNextCustomerInvoiceNumber(
       sales.map((s) => s.invoice_no),
       activeDspOrder.customer_name,
-      3
+      3,
+      customers
     );
 
     const ok = dispatchOrderLoad(activeDspOrder.id, {
@@ -763,7 +781,7 @@ export function Dashboard() {
             <div>
               <div className="min-w-0">
                 <p className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                  Month's Revenue
+                  {ecMonthLabel} Revenue (EC)
                 </p>
                 <p className="mt-1 text-base sm:text-2xl font-black tracking-tight text-foreground tabular-nums break-words">
                   {formatCurrency(monthRevenue)}
@@ -783,7 +801,7 @@ export function Dashboard() {
                   {revenueChange.pct}
                 </span>
                 <span className="text-[9px] sm:text-[10px] font-medium text-muted-foreground">
-                  vs previous month
+                  vs {prevEcMonthLabel}
                 </span>
               </div>
             </div>
@@ -1161,12 +1179,23 @@ export function Dashboard() {
                   onChange={setDspDate}
                 />
                 <div>
-                  <label className="block text-[11px] font-bold text-muted-foreground uppercase mb-1">
-                    FS No # (Commercial Inv)
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-bold text-muted-foreground uppercase">
+                      FS No # (Commercial Inv)
+                    </label>
+                    {activeDspOrder?.with_vat && (
+                      <button
+                        type="button"
+                        onClick={() => setDspFsNo(suggestedFsNo)}
+                        className="text-[10px] font-bold text-slate-700 underline hover:text-slate-950 cursor-pointer"
+                      >
+                        Use Next ({suggestedFsNo})
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
-                    placeholder="Optional e.g. FS-00124"
+                    placeholder="Optional e.g. FS-000001"
                     value={dspFsNo}
                     onChange={(e) => setDspFsNo(e.target.value)}
                     className="fiseha-input font-mono font-bold"

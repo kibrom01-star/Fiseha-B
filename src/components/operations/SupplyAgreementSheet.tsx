@@ -1,10 +1,12 @@
 import { useData } from "../../context/DataContext";
+import type { AgreementFontSize } from "../../types";
 import { getCompanyPrintDetails } from "../../lib/constants";
-import { formatLetterDate } from "../../lib/letterUtils";
+import { formatLetterDate, normalizeAgreementFontSize } from "../../lib/letterUtils";
 
 export interface SupplyAgreementSheetProps {
   contractNo: string;
   dateISO: string;
+  fontSize?: AgreementFontSize;
   supplierName?: string;
   supplierAddress?: string;
   supplierCity?: string;
@@ -64,6 +66,7 @@ function formatInlineBlank(val: string | undefined, fallbackDots: string): strin
 export function SupplyAgreementSheet({
   contractNo,
   dateISO,
+  fontSize = 12,
   supplierName,
   supplierAddress,
   supplierCity,
@@ -99,7 +102,33 @@ export function SupplyAgreementSheet({
     nameAm: companyNameAm,
     phone: companyPhone,
     tin: companyTin,
+    subcity: companySubcity,
+    woreda: companyWoreda,
+    houseNo: companyHouseNo,
   } = getCompanyPrintDetails(company);
+
+  const normalizedFontSize = normalizeAgreementFontSize(fontSize);
+  const bodySizeClass: Record<AgreementFontSize, string> = {
+    12: "text-[12px]",
+    14: "text-[14px]",
+    16: "text-[16px]",
+    18: "text-[18px]",
+  };
+  const headingSizeClass: Record<AgreementFontSize, string> = {
+    12: "text-[13px]",
+    14: "text-[15px]",
+    16: "text-[17px]",
+    18: "text-[19px]",
+  };
+  const titleSizeClass: Record<AgreementFontSize, string> = {
+    12: "text-[18px]",
+    14: "text-[20px]",
+    16: "text-[22px]",
+    18: "text-[24px]",
+  };
+  const bClass = bodySizeClass[normalizedFontSize];
+  const hClass = headingSizeClass[normalizedFontSize];
+  const tClass = titleSizeClass[normalizedFontSize];
 
   const defaultSupplierName = (companyNameAm || companyName || "ፊሰሃ ሃሎው ኮንክሪት ፋብሪካ").trim();
   const resolvedSupplierName =
@@ -107,9 +136,11 @@ export function SupplyAgreementSheet({
   const resolvedSupplierAddress =
     supplierAddress !== undefined ? supplierAddress.trim() : (company?.address || "").trim();
   const resolvedSupplierCity =
-    supplierCity !== undefined ? supplierCity.trim() : (company?.city || "").trim();
-  const resolvedSupplierWoreda = supplierWoreda !== undefined ? supplierWoreda.trim() : "";
-  const resolvedSupplierHouseNo = supplierHouseNo !== undefined ? supplierHouseNo.trim() : "";
+    supplierCity !== undefined ? supplierCity.trim() : companySubcity;
+  const resolvedSupplierWoreda =
+    supplierWoreda !== undefined ? supplierWoreda.trim() : companyWoreda;
+  const resolvedSupplierHouseNo =
+    supplierHouseNo !== undefined ? supplierHouseNo.trim() : companyHouseNo;
   const resolvedSupplierTin =
     supplierTin !== undefined ? supplierTin.trim() : companyTin;
   const resolvedSupplierPhone =
@@ -146,13 +177,13 @@ export function SupplyAgreementSheet({
 
   return (
     <div
-      className={`printable-letter-page mx-auto w-full max-w-[740px] bg-white text-slate-950 border border-slate-300 px-7 py-6 sm:px-9 sm:py-7 min-h-[268mm] print:min-h-[268mm] print:h-[268mm] print:p-6 flex flex-col justify-between shadow-none ${className}`}
+      className={`printable-letter-page mx-auto w-full max-w-[740px] bg-white text-slate-950 border border-slate-300 px-7 py-6 sm:px-9 sm:py-7 min-h-[268mm] print:min-h-[268mm] print:p-6 flex flex-col justify-between shadow-none ${className}`}
     >
-      <div className="space-y-3 text-[11.5px] leading-[1.45] text-slate-950">
+      <div className={`space-y-3 leading-[1.45] text-slate-950 ${bClass}`}>
         {/* Top Ref & Date + Centered Agreement Title (no separating line) */}
         <div className="space-y-1.5 pb-1">
           <div className="flex justify-end">
-            <div className="text-right text-[11.5px] space-y-0.5">
+            <div className={`text-right space-y-0.5 ${bClass}`}>
               <div>
                 <span className="font-bold">የውል ቁጥር፦ </span>
                 <span className="font-mono font-bold">
@@ -168,15 +199,15 @@ export function SupplyAgreementSheet({
             </div>
           </div>
 
-          <h3 className="text-center text-lg sm:text-xl font-black text-slate-950 underline underline-offset-4">
+          <h3 className={`text-center font-black text-slate-950 underline underline-offset-4 ${tClass}`}>
             የብሎኬት (HCB) አቅርቦት ውል
           </h3>
         </div>
 
         {/* 1. Parties */}
         <section className="space-y-1.5 pt-0.5">
-          <h4 className="font-black text-slate-950 text-[12px]">1. የውሉ ተዋዋይ ወገኖች</h4>
-          <div className="grid grid-cols-2 gap-3 text-[11px] border border-slate-400 p-2.5">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>1. የውሉ ተዋዋይ ወገኖች</h4>
+          <div className={`grid grid-cols-2 gap-3 border border-slate-400 p-2.5 ${bClass}`}>
             <div className="space-y-1 pr-2 border-r border-slate-300">
               <div>
                 <span className="font-bold">አቅራቢ፦ </span>
@@ -185,7 +216,7 @@ export function SupplyAgreementSheet({
               <div className="leading-relaxed">
                 <span className="font-bold">አድራሻ፦ </span>
                 <span>{formatInlineBlank(resolvedSupplierAddress, "------")}</span>{" "}
-                <span className="font-bold">ከተማ፦ </span>
+                <span className="font-bold">ክ/ከተማ፦ </span>
                 <span>{formatInlineBlank(resolvedSupplierCity, "------")}</span>{" "}
                 <span className="font-bold">ወረዳ፦ </span>
                 <span>{formatInlineBlank(resolvedSupplierWoreda, "----")}</span>{" "}
@@ -216,7 +247,7 @@ export function SupplyAgreementSheet({
               <div className="leading-relaxed">
                 <span className="font-bold">አድራሻ፦ </span>
                 <span>{formatInlineBlank(customerAddress, "------")}</span>{" "}
-                <span className="font-bold">ከተማ፦ </span>
+                <span className="font-bold">ክ/ከተማ፦ </span>
                 <span>{formatInlineBlank(customerCity, "------")}</span>{" "}
                 <span className="font-bold">ወረዳ፦ </span>
                 <span>{formatInlineBlank(customerWoreda, "----")}</span>{" "}
@@ -241,12 +272,12 @@ export function SupplyAgreementSheet({
 
         {/* 2. Product Type & Price */}
         <section className="space-y-1.5">
-          <h4 className="font-black text-slate-950 text-[12px]">2. የምርት አይነትና ዋጋ</h4>
-          <p className="text-[11px]">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>2. የምርት አይነትና ዋጋ</h4>
+          <p>
             አቅራቢው ከታች የተጠቀሱትን የሆሎው ብሎኬት (HCB) ምርቶች ለገዢው ለማቅረብ፣ ገዢውም ለመግዛት ተስማምተዋል።
           </p>
           {hcbRows.length > 0 && (
-            <table className="w-full max-w-md text-[11px] border border-slate-900 border-collapse">
+            <table className={`w-full max-w-md border border-slate-900 border-collapse ${bClass}`}>
               <thead>
                 <tr className="border-b-2 border-slate-900 font-black text-left">
                   <th className="py-1 px-3 border-r border-slate-400 w-3/5">የብሎኬት ዓይነት</th>
@@ -265,23 +296,28 @@ export function SupplyAgreementSheet({
               </tbody>
             </table>
           )}
-          <p className="text-[11px] font-bold text-slate-900 pt-0.5">
-            ማሳሰቢያ፦ ከላይ የተጠቀሱት የአንዱ ብሎኬት ዋጋዎች 15% የተጨማሪ እሴት ታክስ (VAT) ያካተቱ ናቸው።
-          </p>
+          <div className="space-y-0.5 pt-0.5 font-bold text-slate-900">
+            <p>
+              ማሳሰቢያ፦ ከላይ የተጠቀሱት የአንዱ ብሎኬት ዋጋዎች 15% የተጨማሪ እሴት ታክስ (VAT) ያካተቱ ናቸው።
+            </p>
+            <p>
+              እንዲሁም ከላይ የተሰጠው ዋጋ እንደ ወቅታዊ የገበያ ሁኔታ በማንኛውም ጊዜ ሊለወጥ ይችላል።
+            </p>
+          </div>
         </section>
 
         {/* 3. Product Quality & Supply */}
         <section className="space-y-0.5">
-          <h4 className="font-black text-slate-950 text-[12px]">3. የምርት ጥራትና አቅርቦት</h4>
-          <p className="text-[11px] text-justify">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>3. የምርት ጥራትና አቅርቦት</h4>
+          <p className="text-justify">
             አቅራቢው በተስማሙበት የጥራት ደረጃ መሠረት ብሎኬቶችን ያቀርባል። ገዢው በሚረከብበት ጊዜ የምርቱን ብዛትና ሁኔታ የማረጋገጥ ኃላፊነት አለበት።
           </p>
         </section>
 
         {/* 4. Transportation Cost */}
         <section className="space-y-1.5">
-          <h4 className="font-black text-slate-950 text-[12px]">4. የማጓጓዣ ወጪ</h4>
-          <div className="space-y-1 text-[11px]">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>4. የማጓጓዣ ወጪ</h4>
+          <div className="space-y-1">
             {transportIncluded ? (
               <p className="text-justify font-semibold">
                 የብሎኬት ዋጋ የማጓጓዣ ወጪን ያካተተ በመሆኑ አቅራቢው ምርቱን ከመረከቢያ ቦታው ድረስ በራሱ የትራንስፖርት ወጪ የሚያቀርብ ይሆናል።
@@ -306,21 +342,30 @@ export function SupplyAgreementSheet({
 
         {/* 5. Payment Terms */}
         <section className="space-y-1">
-          <h4 className="font-black text-slate-950 text-[12px]">5. የክፍያ ሁኔታ</h4>
+          <h4 className={`font-black text-slate-950 ${hClass}`}>5. የክፍያ ሁኔታ</h4>
           {section5CustomEnabled && section5CustomText?.trim() ? (
-            <p className="text-[11px] text-justify whitespace-pre-wrap">
+            <p className="text-justify whitespace-pre-wrap">
               {section5CustomText.trim()}
             </p>
+          ) : paymentTermOption === "before_delivery" ? (
+            <>
+              <p className="text-justify">
+                ገዢው ለተጠየቀው የብሎኬት ምርት በሙሉ ክፍያውን ከመረከቡ በፊት (በቅድሚያ) ይፈጽማል። አቅራቢውም ክፍያው እንደተፈጸመ የተጠየቀውን ምርት ያቀርባል።
+              </p>
+              <p>
+                ተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።
+              </p>
+            </>
           ) : (
             <>
-              <p className="text-[11px] text-justify">
+              <p className="text-justify">
                 አቅራቢው{" "}
                 <span className="font-mono font-bold underline underline-offset-4 px-1">
                   {cleanPaymentBlockQty || "________"}
                 </span>{" "}
                 ብዛት ያለው ብሎኬት አቅርቦ ህጋዊ ደረሰኝ ካቀረበ በኋላ ገዢው ክፍያውን {paymentTermAm} ይፈጽማል።
               </p>
-              <p className="text-[11px]">
+              <p>
                 ተፈጻሚ ሆኑ ታክሶችና ተቀናሽ ግብሮች በኢትዮጵያ የግብር ሕግ መሠረት ይፈጸማሉ።
               </p>
             </>
@@ -329,16 +374,16 @@ export function SupplyAgreementSheet({
 
         {/* 6. Effectiveness & Termination */}
         <section className="space-y-0.5">
-          <h4 className="font-black text-slate-950 text-[12px]">6. የውሉ ተፈጻሚነትና ማቋረጥ</h4>
-          <p className="text-[11px] text-justify">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>6. የውሉ ተፈጻሚነትና ማቋረጥ</h4>
+          <p className="text-justify">
             ይህ ውል በሁለቱም ወገኖች ከተፈረመበት ቀን ጀምሮ ተፈጻሚ ይሆናል። በውሉ ላይ የሚደረግ ማንኛውም ማሻሻያ በጽሑፍ እና በሁለቱም ወገኖች ስምምነት ይደረጋል። ውሉ በጽሑፍ ማሳወቂያ ሊቋረጥ ይችላል፤ ከማቋረጡ በፊት የተፈጠሩ የክፍያና ሌሎች ግዴታዎች ግን መፈጸም አለባቸው።
           </p>
         </section>
 
         {/* 7. Signatures */}
         <section className="space-y-2 pt-1">
-          <h4 className="font-black text-slate-950 text-[12px]">7. የሁለቱም ወገኖች ፊርማ</h4>
-          <div className="grid grid-cols-2 gap-6 text-[11px]">
+          <h4 className={`font-black text-slate-950 ${hClass}`}>7. የሁለቱም ወገኖች ፊርማ</h4>
+          <div className={`grid grid-cols-2 gap-6 ${bClass}`}>
             <div className="space-y-2">
               <div>
                 <p className="font-black text-slate-950">አቅራቢ</p>

@@ -2,13 +2,14 @@ import React, { useState, useMemo, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { useData } from "../../context/DataContext";
-import type { Customer, SaleRecord } from "../../types";
+import type { Customer, SaleRecord, PaymentMethod, OfficialLetter, LetterFontSize } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { Badge } from "../common/Badge";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { EmptyState } from "../common/EmptyState";
 import { Pagination } from "../common/Pagination";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
 import {
   formatCurrency,
   formatNumber,
@@ -30,12 +31,16 @@ import {
 } from "../../lib/draftStorage";
 import { summarizeBlockTypesSold } from "../../lib/ledgerSummary";
 import { getNextReceiptCode, sortPaymentsAsc } from "../../lib/receiptOrder";
+import { groupCustomerPayments } from "../../lib/customerPaymentGrouping";
 import { sortByDateOrder } from "../../lib/dateSort";
 import {
   DeliveryInvoiceModal,
   createBlankDirectSaleTemplate,
   type DeliveryInvoiceData,
 } from "./DeliveryInvoiceModal";
+import { OfficialLetterModal } from "./OfficialLetterModal";
+import { getNextLetterRefNo } from "../../lib/letterUtils";
+import { notifySuccess } from "../../lib/notify";
 
 type CustomerFilterTab = "all" | "debtors" | "active_orders";
 type CustomerSortBy = "balance_desc" | "orders_desc" | "purchases_desc" | "name_asc";
@@ -70,6 +75,8 @@ export function CustomersView() {
     getSalePaymentSummary,
     recordCustomerAccountPayment,
     addPaymentToSale,
+    officialLetters = [],
+    setOfficialLetters,
   } = useData();
 
   const {
@@ -89,6 +96,51 @@ export function CustomersView() {
   const [ledgerCust, setLedgerCust] = useState<Customer | null>(null);
   const [ledgerTab, setLedgerTab] = useState<LedgerModalTab>("unpaid");
   const [blankInvoice, setBlankInvoice] = useState<DeliveryInvoiceData | null>(null);
+  const [agingLetterPreview, setAgingLetterPreview] = useState<OfficialLetter | null>(null);
+
+  const handleGenerateAgingLetter = (customer: Customer, balance: number, agingDays: number) => {
+    const refNo = getNextLetterRefNo(officialLetters, "am", todayISO());
+    const formattedBal = formatCurrency(balance);
+    const agingPhrase = agingDays > 0 ? `ከ${agingDays} ቀናት በፊት ጀምሮ ያለ` : "ያልተከፈለ";
+
+    const bodyAm = `ድርጅታችን ከዚህ ቀደም ባቀረበልዎ የኮንክሪት ብሎኬት (HCB) ሽያጭ መሠረት፣ በሂሳብ መዝገባችን ላይ የደረሰውን ያልተከፈለ ቀሪ ሂሳብ ስናጣራ በአጠቃላይ ${formattedBal} (${agingPhrase}) ቀሪ እዳ እንዳለብዎት ያሳያል።
+
+ይህ ያልተከፈለ ሂሳብ የክፍያ ጊዜው ካለፈ በርካታ ቀናት ያስቆጠረ በመሆኑ፣ የፋይናንስ ኦዲትና የጥሬ ገንዘብ ፍሰት ስራችንን እያስተጓጎለ ይገኛል።
+
+ስለሆነም ይህ ማሳሰቢያ ደብዳቤ ከደረሰዎት ቀን ጀምሮ ባሉት 3 (ሶስት) የስራ ቀናት ውስጥ የተጠቀሰውን ቀሪ ሂሳብ በድርጅታችን የባንክ ሂሳብ ወይም በዋናው ገንዘብ ያዥ በኩል ገቢ በማድረግ የክፍያ ደረሰኝ ቅጂ እንድታቀርቡልን በትህትና እናሳስባለን። የሂሳብ ማጣራት ወይም ማስተካከያ የሚያስፈልግዎት ከሆነ ከፋይናንስ ክፍላችን ጋር በአካል ወይም በስልክ በመገናኘት ማረጋገጥ እንደሚችሉ እንገልጻለን።
+
+ለተባባሪነታችሁ በቅድሚያ እናመሰግናለን።`;
+
+    const newLetter: OfficialLetter = {
+      id: `ltr_aging_${customer.id}_${Date.now()}`,
+      ref_no: refNo,
+      date: todayISO(),
+      language: "am",
+      font_size: 14,
+      recipient_name: customer.name,
+      recipient_organization: customer.name,
+      recipient_address: customer.address || "",
+      subject: `ጉዳዩ፡- ጊዜው ያለፈበትን ያልተከፈለ ቀሪ ${formattedBal} ሂሳብ ስለመጠየቅ (Aging Balance Demand Notice)`,
+      salutation: `ለ${customer.name}፤`,
+      body: bodyAm,
+      closing: `ከሰላምታ ጋር\nየፋይናንስና ሂሳብ አስተዳደር ክፍል`,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    setOfficialLetters((prev) => [newLetter, ...prev]);
+    setAgingLetterPreview(newLetter);
+    notifySuccess(`Aging demand letter ${refNo} generated for ${customer.name}.`);
+  };
+
+  const handleUpdateLetterFontSize = (letterId: string, fontSize: LetterFontSize) => {
+    setOfficialLetters((prev) =>
+      prev.map((l) => (l.id === letterId ? { ...l, font_size: fontSize } : l))
+    );
+    if (agingLetterPreview && agingLetterPreview.id === letterId) {
+      setAgingLetterPreview({ ...agingLetterPreview, font_size: fontSize });
+    }
+  };
 
   // Manage print isolation so the rest of the web app is completely hidden during customer statement print
   useEffect(() => {
@@ -119,6 +171,7 @@ export function CustomersView() {
       truck_plate: "",
       driver_name: "",
       address: "",
+      invoice_prefix: "",
     }
   );
 
@@ -158,12 +211,18 @@ export function CustomersView() {
   };
 
   const [payAmount, setPayAmount] = useState<number | "">("");
-  const [payMethod, setPayMethod] = useState<"Cash" | "Transfer" | "">("");
+  const [payMethod, setPayMethod] = useState<PaymentMethod | "">("");
   const [payDate, setPayDate] = useState<string>(todayISO());
   const [payRecNo, setPayRecNo] = useState<string>("");
   const [payNote, setPayNote] = useState<string>("");
 
-  const allSaleInvoiceNos = useMemo(() => sales.map((s) => s.invoice_no), [sales]);
+  const allSaleInvoiceNos = useMemo(
+    () => [
+      ...sales.map((s) => s.invoice_no),
+      ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+    ],
+    [sales, orders]
+  );
 
   // Compute rich customer ledger metrics (optimized with O(N) Maps for smooth performance on lower-spec computers)
   const enrichedCustomers = useMemo(() => {
@@ -292,7 +351,7 @@ export function CustomersView() {
       });
       const unpaidInvoicesCount = unpaidSales.length;
       const unpaidBlocksSummary = summarizeBlockTypesSold(unpaidSales, hcbTypes);
-      const nextInvoiceNo = getNextCustomerInvoiceNumber(allSaleInvoiceNos, c.name, 3);
+      const nextInvoiceNo = getNextCustomerInvoiceNumber(allSaleInvoiceNos, c.name, 3, c);
 
       return {
         customer: c,
@@ -361,7 +420,7 @@ export function CustomersView() {
 
   // Pagination for high-performance rendering on lower-spec PCs
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 20;
+  const pageSize = 50;
 
   useEffect(() => {
     setCurrentPage(1);
@@ -416,18 +475,24 @@ export function CustomersView() {
       });
     });
 
-    found.custPayments.forEach((p) => {
-      const linkedSale = found.custSales.find((s) => s.id === p.sale_id);
+    const rawGroupedPayments = groupCustomerPayments(found.custPayments, found.custSales);
+
+    rawGroupedPayments.forEach((grp) => {
+      const description = grp.isBulk
+        ? `Bulk payment (${grp.invoiceNos.length || grp.saleIds.length} sales: ${grp.invoiceNos
+            .slice(0, 3)
+            .join(", ")}${grp.invoiceNos.length > 3 ? ` +${grp.invoiceNos.length - 3} more` : ""})`
+        : `Payment received against ${grp.invoiceNos[0] || "Account"}`;
       rawEvents.push({
-        id: `pay-${p.id}`,
-        date: p.date,
-        createdAt: p.created_at || p.date,
+        id: grp.isBulk ? `pay-grp-${grp.groupId}` : `pay-${grp.representativeId}`,
+        date: grp.date,
+        createdAt: grp.createdAt || grp.date,
         type: "PAYMENT",
-        reference: p.reference_no || p.reference_number || linkedSale?.invoice_no || "RCPT",
-        description: `Payment received against ${linkedSale?.invoice_no || "Account"}`,
-        methodOrStatus: p.method,
+        reference: grp.reference || grp.invoiceNos[0] || "RCPT",
+        description,
+        methodOrStatus: grp.method,
         debit: 0,
-        credit: p.amount,
+        credit: grp.totalAmount,
       });
     });
 
@@ -446,8 +511,14 @@ export function CustomersView() {
       };
     });
 
+    const groupedPayments = [...rawGroupedPayments].sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      return (b.createdAt || "").localeCompare(a.createdAt || "");
+    });
+
     return {
       ...found,
+      groupedPayments,
       statementEntries,
       unpaidSales: found.unpaidSales,
     };
@@ -511,7 +582,15 @@ export function CustomersView() {
   const handleOpenAdd = () => {
     setEditingCustomer(null);
     setDraftRecovered(false);
-    setFormData({ name: "", phone: "", tin: "", truck_plate: "", driver_name: "", address: "" });
+    setFormData({
+      name: "",
+      phone: "",
+      tin: "",
+      truck_plate: "",
+      driver_name: "",
+      address: "",
+      invoice_prefix: "",
+    });
     setCustomerFormError(null);
     setModalOpen(true);
   };
@@ -528,6 +607,7 @@ export function CustomersView() {
       truck_plate: c.truck_plate || "",
       driver_name: c.driver_name || "",
       address: c.address || "",
+      invoice_prefix: c.invoice_prefix || "",
     });
     setCustomerFormError(null);
     setModalOpen(true);
@@ -542,6 +622,12 @@ export function CustomersView() {
       return;
     }
 
+    const cleanPrefix = String(formData.invoice_prefix || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 8);
+
     const payload = {
       name: cleanName,
       phone: formData.phone.trim(),
@@ -549,6 +635,7 @@ export function CustomersView() {
       truck_plate: formData.truck_plate.trim().toUpperCase() || undefined,
       driver_name: normalizeEntityName(formData.driver_name) || undefined,
       address: formData.address.trim(),
+      invoice_prefix: cleanPrefix || undefined,
     };
 
     if (editingCustomer) {
@@ -828,7 +915,7 @@ export function CustomersView() {
                           <button
                             type="button"
                             onClick={() => setBlankInvoice(createBlankDirectSaleTemplate(c, item.nextInvoiceNo))}
-                            title={`Print blank direct sale invoice #${item.nextInvoiceNo} for ${c.name}`}
+                            title={`Print blank goods delivery note #${item.nextInvoiceNo} for ${c.name}`}
                             className="px-2.5 py-1.5 rounded border border-border bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-foreground text-xs font-bold font-mono transition cursor-pointer whitespace-nowrap"
                           >
                             Blank ({item.nextInvoiceNo})
@@ -844,13 +931,25 @@ export function CustomersView() {
                             Ledger
                           </button>
                           {stats.balance > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenReceivePayment(c)}
-                              className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer"
-                            >
-                              Pay
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleGenerateAgingLetter(c, stats.balance, item.oldestUnpaidDays)
+                                }
+                                title="Draft formal demand notice letter for overdue aging balance"
+                                className="px-2.5 py-1.5 rounded bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-400 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                              >
+                                Aging Letter
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenReceivePayment(c)}
+                                className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer"
+                              >
+                                Pay
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -1029,6 +1128,19 @@ export function CustomersView() {
                       Receive Payment
                     </button>
 
+                    {stats.balance > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleGenerateAgingLetter(c, stats.balance, item.oldestUnpaidDays)
+                        }
+                        title="Draft formal demand notice letter for overdue aging balance"
+                        className="px-3 py-1.5 rounded bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-400 font-bold text-xs cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Aging Letter
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setBlankInvoice(createBlankDirectSaleTemplate(c, item.nextInvoiceNo))}
@@ -1163,6 +1275,25 @@ export function CustomersView() {
                 />
               </div>
 
+              <div>
+                <label className="fiseha-label">Invoice Prefix Exception (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="Default: GDN (e.g. SAN for SAN-001)"
+                  value={formData.invoice_prefix || ""}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      invoice_prefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
+                    })
+                  }
+                  className="fiseha-input font-mono uppercase"
+                />
+                <p className="text-[11px] text-muted-foreground mt-1">
+                  Leave blank for normal GDN-001 numbering. Enter a custom prefix (e.g. SAN) for exception customers.
+                </p>
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-white/20 dark:border-white/10">
                 <Button type="button" variant="outline" onClick={closeCustomerModal}>
                   Cancel
@@ -1280,16 +1411,12 @@ export function CustomersView() {
 
               <div>
                 <label className="fiseha-label">Payment Method *</label>
-                <select
+                <PaymentMethodSelect
                   required
                   value={payMethod}
-                  onChange={(e) => setPayMethod(e.target.value as "Cash" | "Transfer" | "")}
-                  className="fiseha-input"
-                >
-                  <option value="">-- Select Payment Method --</option>
-                  <option value="Cash">Cash</option>
-                  <option value="Transfer">Bank Transfer</option>
-                </select>
+                  onChange={(method) => setPayMethod(method)}
+                  className="fiseha-input font-bold"
+                />
               </div>
 
               <div>
@@ -1353,13 +1480,29 @@ export function CustomersView() {
 
               <div className="flex flex-wrap items-center gap-1.5">
                 {activeLedgerData.stats.balance > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenReceivePayment(activeLedgerData.customer)}
-                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer"
-                  >
-                    Receive Payment
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleGenerateAgingLetter(
+                          activeLedgerData.customer,
+                          activeLedgerData.stats.balance,
+                          activeLedgerData.oldestUnpaidDays
+                        )
+                      }
+                      title="Draft formal demand notice letter for overdue aging balance"
+                      className="px-2.5 py-1.5 rounded bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-400 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                    >
+                      Aging Letter
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReceivePayment(activeLedgerData.customer)}
+                      className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer"
+                    >
+                      Receive Payment
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -1529,7 +1672,7 @@ export function CustomersView() {
                   },
                   {
                     id: "payments" as const,
-                    label: `Payment Receipts (${activeLedgerData.custPayments.length})`,
+                    label: `Payment Receipts (${activeLedgerData.groupedPayments.length})`,
                   },
                   {
                     id: "orders" as const,
@@ -1914,9 +2057,9 @@ export function CustomersView() {
               {ledgerTab === "payments" && (
                 <div className="no-print print:hidden">
                   <h4 className="text-xs font-black uppercase text-muted-foreground mb-2">
-                    Payment Installment Receipts ({activeLedgerData.custPayments.length})
+                    Payment Installment Receipts ({activeLedgerData.groupedPayments.length})
                   </h4>
-                  {activeLedgerData.custPayments.length === 0 ? (
+                  {activeLedgerData.groupedPayments.length === 0 ? (
                     <p className="text-xs text-muted-foreground text-center py-6 border border-border rounded-xl">
                       No payment receipts recorded for this customer yet.
                     </p>
@@ -1934,28 +2077,52 @@ export function CustomersView() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border/60">
-                          {activeLedgerData.custPayments.map((p) => {
-                            const inv = activeLedgerData.custSales.find((s) => s.id === p.sale_id);
+                          {activeLedgerData.groupedPayments.map((grp) => {
+                            const invSummary = grp.isBulk
+                              ? `Bulk (${grp.invoiceNos.length || grp.saleIds.length} sales: ${grp.invoiceNos
+                                  .slice(0, 3)
+                                  .join(", ")}${
+                                  grp.invoiceNos.length > 3 ? ` +${grp.invoiceNos.length - 3} more` : ""
+                                })`
+                              : grp.invoiceNos[0] || "Account";
                             return (
-                              <tr key={p.id}>
+                              <tr key={grp.groupId}>
                                 <td className="p-2.5 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                                  {p.reference_no || p.reference_number || "—"}
+                                  {grp.reference || "—"}
                                 </td>
-                                <td className="p-2.5 whitespace-nowrap">{formatDate(p.date)}</td>
-                                <td className="p-2.5 font-mono font-bold">
-                                  {inv?.invoice_no || "Account"}
+                                <td className="p-2.5 whitespace-nowrap">{formatDate(grp.date)}</td>
+                                <td
+                                  className="p-2.5 font-mono font-bold"
+                                  title={grp.invoiceNos.join(", ")}
+                                >
+                                  {invSummary}
                                 </td>
-                                <td className="p-2.5 font-bold">{p.method}</td>
+                                <td className="p-2.5 font-bold">{grp.method}</td>
                                 <td className="p-2.5 text-muted-foreground">
-                                  {p.note || "—"}
+                                  {grp.note || "—"}
                                 </td>
                                 <td className="p-2.5 text-right tabular-nums font-black text-emerald-600">
-                                  {formatCurrency(p.amount)}
+                                  {formatCurrency(grp.totalAmount)}
                                 </td>
                               </tr>
                             );
                           })}
                         </tbody>
+                        <tfoot className="border-t-2 border-border bg-slate-50 dark:bg-white/5 font-bold">
+                          <tr>
+                            <td colSpan={5} className="p-2.5 text-right">
+                              Total Received:
+                            </td>
+                            <td className="p-2.5 text-right tabular-nums font-black text-emerald-600">
+                              {formatCurrency(
+                                activeLedgerData.groupedPayments.reduce(
+                                  (sum, grp) => sum + grp.totalAmount,
+                                  0
+                                )
+                              )}
+                            </td>
+                          </tr>
+                        </tfoot>
                       </table>
                     </div>
                   )}
@@ -2076,6 +2243,14 @@ export function CustomersView() {
 
       {blankInvoice && (
         <DeliveryInvoiceModal data={blankInvoice} onClose={() => setBlankInvoice(null)} />
+      )}
+
+      {agingLetterPreview && (
+        <OfficialLetterModal
+          letter={agingLetterPreview}
+          onUpdateFontSize={handleUpdateLetterFontSize}
+          onClose={() => setAgingLetterPreview(null)}
+        />
       )}
     </div>
   );

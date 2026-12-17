@@ -57,6 +57,9 @@ export function WeeklyReportView({
     materialPurchases = [],
     labourPayments = [],
     pumicePurchases = [],
+    taxSettlements = [],
+    manualVatSales = [],
+    vatPurchases = [],
     hcbTypes = [],
     machines = [],
     customers = [],
@@ -109,8 +112,22 @@ export function WeeklyReportView({
         materialPurchases,
         labourPayments,
         pumicePurchases,
+        taxSettlements,
+        manualVatSales,
+        vatPurchases,
       }),
-    [periodMode, productions, sales, expenses, materialPurchases, labourPayments, pumicePurchases]
+    [
+      periodMode,
+      productions,
+      sales,
+      expenses,
+      materialPurchases,
+      labourPayments,
+      pumicePurchases,
+      taxSettlements,
+      manualVatSales,
+      vatPurchases,
+    ]
   );
 
   const report = useMemo(
@@ -126,6 +143,9 @@ export function WeeklyReportView({
         materialPurchases,
         labourPayments,
         pumicePurchases,
+        taxSettlements,
+        manualVatSales,
+        vatPurchases,
         hcbTypes,
         machines,
       }),
@@ -140,6 +160,9 @@ export function WeeklyReportView({
       materialPurchases,
       labourPayments,
       pumicePurchases,
+      taxSettlements,
+      manualVatSales,
+      vatPurchases,
       hcbTypes,
       machines,
     ]
@@ -163,6 +186,9 @@ export function WeeklyReportView({
         materialPurchases,
         labourPayments,
         pumicePurchases,
+        taxSettlements,
+        manualVatSales,
+        vatPurchases,
         hcbTypes,
         machines,
       }),
@@ -177,6 +203,9 @@ export function WeeklyReportView({
       materialPurchases,
       labourPayments,
       pumicePurchases,
+      taxSettlements,
+      manualVatSales,
+      vatPurchases,
       hcbTypes,
       machines,
     ]
@@ -191,9 +220,7 @@ export function WeeklyReportView({
     const result: Array<{
       id: string;
       name: string;
-      phone?: string;
       balance: number;
-      hcbBreakdown: Array<{ code: string; name: string; quantity: number }>;
     }> = [];
 
     customers.forEach((cust) => {
@@ -208,54 +235,27 @@ export function WeeklyReportView({
 
       let totalPurchases = 0;
       let totalPaid = 0;
-      const typeQtyMap = new Map<string, number>();
 
       custSales.forEach((s) => {
-        const sPrice = Number(s.total_price) || 0;
-        totalPurchases += sPrice;
-
+        totalPurchases += Number(s.total_price) || 0;
         const salePayments = payments.filter((p) => p.sale_id === s.id);
         salePayments.forEach((p) => {
           totalPaid += Number(p.amount) || 0;
-        });
-
-        const items =
-          s.items && s.items.length > 0
-            ? s.items
-            : [{ hcb_type_id: s.hcb_type_id, quantity: Number(s.quantity) || 0 }];
-
-        items.forEach((it) => {
-          if (!it.hcb_type_id) return;
-          const qty = Number(it.quantity) || 0;
-          if (qty <= 0) return;
-          typeQtyMap.set(it.hcb_type_id, (typeQtyMap.get(it.hcb_type_id) || 0) + qty);
         });
       });
 
       const balance = Math.max(0, totalPurchases - totalPaid);
       if (balance > 1) {
-        const hcbBreakdown: Array<{ code: string; name: string; quantity: number }> = [];
-        typeQtyMap.forEach((qty, hcbId) => {
-          const hcb = hcbTypes.find((ht) => ht.id === hcbId);
-          hcbBreakdown.push({
-            code: hcb?.code || "HCB",
-            name: hcb?.name || "Standard Block",
-            quantity: qty,
-          });
-        });
-
         result.push({
           id: cust.id,
           name: cust.name,
-          phone: cust.phone,
           balance,
-          hcbBreakdown,
         });
       }
     });
 
     return result.sort((a, b) => b.balance - a.balance);
-  }, [customers, sales, payments, hcbTypes]);
+  }, [customers, sales, payments]);
 
   const vendorOutstandingList = useMemo(() => {
     const map = new Map<
@@ -263,7 +263,6 @@ export function WeeklyReportView({
       {
         name: string;
         balance: number;
-        items: Array<{ label: string; quantity: number; unit: string; cost: number }>;
       }
     >();
 
@@ -277,16 +276,10 @@ export function WeeklyReportView({
       const key = normalizeEntityKey(sup);
       let entry = map.get(key);
       if (!entry) {
-        entry = { name: sup, balance: 0, items: [] };
+        entry = { name: sup, balance: 0 };
         map.set(key, entry);
       }
       entry.balance += balance;
-      entry.items.push({
-        label: mp.material_name || "Material",
-        quantity: Number(mp.quantity) || 0,
-        unit: mp.unit || "units",
-        cost: totalCost,
-      });
     });
 
     pumicePurchases.forEach((pp) => {
@@ -299,16 +292,10 @@ export function WeeklyReportView({
       const key = normalizeEntityKey(sup);
       let entry = map.get(key);
       if (!entry) {
-        entry = { name: sup, balance: 0, items: [] };
+        entry = { name: sup, balance: 0 };
         map.set(key, entry);
       }
       entry.balance += balance;
-      entry.items.push({
-        label: "Pumice Trip",
-        quantity: Number(pp.quantity_trucks) || 1,
-        unit: pp.unit || "trip",
-        cost: totalCost,
-      });
     });
 
     return Array.from(map.values()).sort((a, b) => b.balance - a.balance);
@@ -799,7 +786,7 @@ export function WeeklyReportView({
       `${t("Revenue", "ገቢ")}: ${formatCurrency(profitLoss.revenue)} | ${t("Total Costs", "ጠቅላላ ወጪ")}: ${formatCurrency(profitLoss.totalCosts)}`,
       `${t("Customer Receivables", "የደንበኞች ቀሪ")}: ${formatCurrency(outstandingTotal)} | ${t("Supplier Payables", "የአቅራቢዎች ዕዳ")}: ${formatCurrency(totalSupplierPayablesAllTime)}`,
       `${t("Cash + Transfer Collected", "በጥሬ ገንዘብ እና ባንክ የተሰበሰበ")}: ${formatCurrency(report.sales.totalCollected)} (${t("Cash", "ጥሬ ገንዘብ")}: ${formatCurrency(report.sales.cashCollected)} | ${t("Transfer", "ባንክ")}: ${formatCurrency(report.sales.transferCollected)})`,
-      `${t("Total Cost/Block", "ጠቅላላ ወጪ/ብሎክ")}: ${unitEconomics.totalCostPerBlock !== null ? formatCurrency(unitEconomics.totalCostPerBlock) : "—"} | ${t("Pumice Cost/Block", "የፑምሚስ ወጪ/ብሎክ")}: ${unitEconomics.pumiceCostPerBlock !== null ? formatCurrency(unitEconomics.pumiceCostPerBlock) : "—"} | ${t("Avg Selling Price", "አማካይ የሽያጭ ዋጋ")}: ${unitEconomics.avgSellingPrice !== null ? formatCurrency(unitEconomics.avgSellingPrice) : "—"}`,
+      `${t("Total Cost/Block", "ጠቅላላ ወጪ/ብሎክ")}: ${unitEconomics.totalCostPerBlock !== null ? formatCurrency(unitEconomics.totalCostPerBlock) : "—"} | ${t("Cement Cost/Block", "የሲሚንቶ ወጪ/ብሎክ")}: ${unitEconomics.cementCostPerBlock !== null ? formatCurrency(unitEconomics.cementCostPerBlock) : "—"} | ${t("Pumice Cost/Block", "የፑምሚስ ወጪ/ብሎክ")}: ${unitEconomics.pumiceCostPerBlock !== null ? formatCurrency(unitEconomics.pumiceCostPerBlock) : "—"} | ${t("Avg Selling Price", "አማካይ የሽያጭ ዋጋ")}: ${unitEconomics.avgSellingPrice !== null ? formatCurrency(unitEconomics.avgSellingPrice) : "—"}`,
       `${t("Selling Price Check", "የሽያጭ ዋጋ ትርፋማነት")}: ${
         unitEconomics.isSellingPriceProfitable === true
           ? t("PROFITABLE", "አትራፊ ነው")
@@ -810,7 +797,11 @@ export function WeeklyReportView({
       `${t("1 Trip Pumice Produces", "1 መኪና ፑምሚስ የሚያመርተው")}: ${unitEconomics.blocksPerPumiceTrip !== null ? `${formatNumber(Math.round(unitEconomics.blocksPerPumiceTrip))} ${blkUnit}` : "—"}`,
       `${t("Cement/Block", "ሲሚንቶ/ብሎክ")}: ${unitEconomics.cementBagsPerBlock !== null ? `${unitEconomics.cementBagsPerBlock.toFixed(3)} ${t("bags", "ከረጢት")}` : "—"}`,
       `${t("Labour/Block", "ጉልበት/ብሎክ")}: ${unitEconomics.labourPerBlock !== null ? formatCurrency(unitEconomics.labourPerBlock) : "—"}`,
+      `${t("Salary/Block", "ደመወዝ/ብሎክ")}: ${unitEconomics.officeAdminSalaryPerBlock !== null ? formatCurrency(unitEconomics.officeAdminSalaryPerBlock) : "—"}`,
+      `${t("Electricity/Block", "ኤሌክትሪክ/ብሎክ")}: ${unitEconomics.electricityPerBlock !== null ? formatCurrency(unitEconomics.electricityPerBlock) : "—"}`,
+      `${t("Land Rent/Block", "የመሬት ኪራይ/ብሎክ")}: ${unitEconomics.landRentPerBlock !== null ? formatCurrency(unitEconomics.landRentPerBlock) : "—"}`,
       `${t("Expense/Block", "ወጪ/ብሎክ")}: ${unitEconomics.expensePerBlock !== null ? formatCurrency(unitEconomics.expensePerBlock) : "—"}`,
+      `${t("Tax/Block", "ታክስ/ብሎክ")}: ${unitEconomics.taxPerBlock !== null ? formatCurrency(unitEconomics.taxPerBlock) : "—"}`,
       `${periodLabels.vsPrevShort} ${formatDate(comparison.previousWeekStart)}–${formatDate(comparison.previousWeekEnd)}:`,
       `  • ${t("Blocks/Trip", "ብሎክ/መኪና")}: ${statusBadgeLabel(wowTrip.status)} (${formatMetricDelta(wowTrip)})`,
       `  • ${t("Cost/Block", "ወጪ/ብሎክ")}: ${statusBadgeLabel(wowCost.status)} (${formatMetricDelta(wowCost)})`,
@@ -1040,6 +1031,9 @@ export function WeeklyReportView({
             <p className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
               {formatNumber(report.sales.blocksSold)} {t("blocks across", "ብሎኬቶች በ")}{" "}
               {report.sales.invoicesCount} {t("sales", "ሽያጮች")}
+              {report.manualVatSales.count > 0
+                ? ` + ${report.manualVatSales.count} ${t("manual VAT", "ማኑዋል ቫት")}`
+                : ""}
             </p>
           </div>
 
@@ -1051,7 +1045,7 @@ export function WeeklyReportView({
               {formatCurrency(profitLoss.totalCosts)}
             </p>
             <p className="text-[11px] text-slate-600 mt-0.5">
-              {t("Materials, pumice, labour & expenses", "ጥሬ ዕቃ፣ ፑምሚስ፣ ጉልበት እና ወጪዎች")}
+              {t("Materials, pumice, labour, expenses & tax", "ጥሬ ዕቃ፣ ፑምሚስ፣ ጉልበት፣ ወጪዎች እና ታክስ")}
             </p>
           </div>
 
@@ -1108,9 +1102,22 @@ export function WeeklyReportView({
                   {report.sales.invoicesCount} {t("invoices", "ደረሰኞች")})
                 </td>
                 <td className="p-2.5 text-right font-mono font-black tabular-nums text-emerald-700">
-                  +{formatCurrency(profitLoss.revenue)}
+                  +{formatCurrency(profitLoss.blockSalesRevenue)}
                 </td>
               </tr>
+              {profitLoss.manualVatRevenue > 0 && (
+                <tr className="hover:bg-slate-50">
+                  <td className="p-2.5 font-bold text-slate-900">
+                    {t("Manual VAT Sales (+)", "ማኑዋል የቫት ሽያጭ (+)")}
+                  </td>
+                  <td className="p-2.5 text-slate-600 font-mono tabular-nums">
+                    {report.manualVatSales.count} {t("VAT entries", "የቫት መዝገቦች")}
+                  </td>
+                  <td className="p-2.5 text-right font-mono font-black tabular-nums text-emerald-700">
+                    +{formatCurrency(profitLoss.manualVatRevenue)}
+                  </td>
+                </tr>
+              )}
               <tr className="hover:bg-slate-50">
                 <td className="p-2.5 font-semibold text-slate-900">
                   {t("Cement Purchases (-)", "የሲሚንቶ ግዢ (-)")}
@@ -1171,6 +1178,30 @@ export function WeeklyReportView({
                 </td>
                 <td className="p-2.5 text-right font-mono font-bold tabular-nums text-rose-700">
                   -{formatCurrency(profitLoss.expenseCost)}
+                </td>
+              </tr>
+              {profitLoss.vatPurchaseCost > 0 && (
+                <tr className="hover:bg-slate-50">
+                  <td className="p-2.5 font-semibold text-slate-900">
+                    {t("VAT Purchases (-)", "የቫት ግዢዎች (-)")}
+                  </td>
+                  <td className="p-2.5 text-slate-600 font-mono tabular-nums">
+                    {report.vatPurchases.paidCount} {t("paid VAT purchases", "የተከፈሉ የቫት ግዢዎች")}
+                  </td>
+                  <td className="p-2.5 text-right font-mono font-bold tabular-nums text-rose-700">
+                    -{formatCurrency(profitLoss.vatPurchaseCost)}
+                  </td>
+                </tr>
+              )}
+              <tr className="hover:bg-slate-50">
+                <td className="p-2.5 font-semibold text-slate-900">
+                  {t("Government Tax (-)", "የመንግስት ታክስ (-)")}
+                </td>
+                <td className="p-2.5 text-slate-600 font-mono tabular-nums">
+                  {report.taxSettlements.count} {t("tax payments", "የታክስ ክፍያዎች")}
+                </td>
+                <td className="p-2.5 text-right font-mono font-bold tabular-nums text-rose-700">
+                  -{formatCurrency(profitLoss.taxCost)}
                 </td>
               </tr>
             </tbody>
@@ -1272,115 +1303,90 @@ export function WeeklyReportView({
           </div>
         </div>
 
-        {/* Customer Outstanding Breakdown List by HCB Types */}
-        <div className="pt-2 border-t border-slate-200 space-y-2">
-          <h3 className="text-xs font-black uppercase text-slate-900">
-            {t(
-              "Customer Outstanding Balances & HCB Types Owed by Customer",
-              "የደንበኞች የቀሪ ሒሳብ እና ያልተከፈለ የብሎክ ዓይነት ዝርዝር (በእያንዳንዱ ደንበኛ)"
+        <div className="pt-2 border-t border-slate-200 grid grid-cols-1 lg:grid-cols-2 print:grid-cols-2 gap-4">
+          {/* Customer Outstanding Balances — Name & Total Balance Only */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-black uppercase text-slate-900">
+              {t("Customer Outstanding Balances", "የደንበኞች ቀሪ ሒሳብ")}
+            </h3>
+            {customerOutstandingList.length === 0 ? (
+              <p className="text-[11px] text-slate-500 italic">
+                {t("No customer outstanding balances found.", "ምንም ያልተከፈለ የደንበኛ ቀሪ ሒሳብ የለም።")}
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-300 rounded">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-100 border-b border-slate-300 text-[10px] font-black uppercase text-slate-700">
+                    <tr>
+                      <th className="py-2 px-3">{t("Customer Name", "የደንበኛ ስም")}</th>
+                      <th className="py-2 px-3 text-right">{t("Total Balance", "ጠቅላላ ቀሪ ሒሳብ")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 bg-white">
+                    {customerOutstandingList.map((c) => (
+                      <tr key={c.id} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-bold text-slate-900">{c.name}</td>
+                        <td className="py-2 px-3 text-right font-mono font-black text-rose-900 tabular-nums">
+                          {formatCurrency(c.balance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 border-t border-slate-300 font-black">
+                    <tr>
+                      <td className="py-2 px-3 text-slate-900">{t("Total", "ድምር")}</td>
+                      <td className="py-2 px-3 text-right font-mono text-rose-950 tabular-nums">
+                        {formatCurrency(
+                          customerOutstandingList.reduce((sum, c) => sum + c.balance, 0)
+                        )}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
             )}
-          </h3>
-          {customerOutstandingList.length === 0 ? (
-            <p className="text-[11px] text-slate-500 italic">
-              {t("No customer outstanding balances found.", "ምንም ያልተከፈለ የደንበኛ ቀሪ ሒሳብ የለም።")}
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-2.5">
-              {customerOutstandingList.map((c) => (
-                <div
-                  key={c.id}
-                  className="p-3 rounded border border-rose-200 bg-white space-y-1.5 print:break-inside-avoid"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <span className="font-bold text-slate-900 text-xs">{c.name}</span>
-                      {c.phone && (
-                        <span className="text-[10px] text-slate-500 block font-mono">{c.phone}</span>
-                      )}
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[10px] text-slate-500 block">
-                        {t("Balance Due", "ቀሪ ሒሳብ")}
-                      </span>
-                      <span className="text-sm font-mono font-black text-rose-900 tabular-nums">
-                        {formatCurrency(c.balance)}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="pt-1 border-t border-slate-100 text-[11px] text-slate-700">
-                    <span className="text-[10px] font-bold text-slate-600 block uppercase">
-                      {t("HCB Types Owed:", "ያልተከፈሉ የብሎክ ዓይነቶች:")}
-                    </span>
-                    <div className="flex flex-wrap gap-1 mt-0.5">
-                      {c.hcbBreakdown.map((item, idx) => (
-                        <span
-                          key={idx}
-                          className="inline-block bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded text-[10px] font-mono"
-                        >
-                          <strong>{item.code}</strong> ({item.name}): {formatNumber(item.quantity)}{" "}
-                          {blkUnit}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+          </div>
 
-        {/* Vendor Outstanding Breakdown List by Supplier */}
-        <div className="pt-2 border-t border-slate-200 space-y-2">
-          <h3 className="text-xs font-black uppercase text-slate-900">
-            {t(
-              "Supplier Payables & Unpaid Credit Items by Vendor",
-              "የአቅራቢዎች ዕዳ እና ያልተከፈሉ ጥሬ ዕቃዎች ዝርዝር (በአቅራቢ)"
+          {/* Supplier Payables — Name & Total Balance Only */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-black uppercase text-slate-900">
+              {t("Supplier Payables", "የአቅራቢዎች ዕዳ")}
+            </h3>
+            {vendorOutstandingList.length === 0 ? (
+              <p className="text-[11px] text-slate-500 italic">
+                {t("No supplier payable balances found.", "ምንም ያልተከፈለ የአቅራቢ ዕዳ የለም።")}
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-300 rounded">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-100 border-b border-slate-300 text-[10px] font-black uppercase text-slate-700">
+                    <tr>
+                      <th className="py-2 px-3">{t("Supplier Name", "የአቅራቢ ስም")}</th>
+                      <th className="py-2 px-3 text-right">{t("Total Balance", "ጠቅላላ ቀሪ ዕዳ")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 bg-white">
+                    {vendorOutstandingList.map((v, i) => (
+                      <tr key={i} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-bold text-slate-900">{v.name}</td>
+                        <td className="py-2 px-3 text-right font-mono font-black text-amber-950 tabular-nums">
+                          {formatCurrency(v.balance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 border-t border-slate-300 font-black">
+                    <tr>
+                      <td className="py-2 px-3 text-slate-900">{t("Total", "ድምር")}</td>
+                      <td className="py-2 px-3 text-right font-mono text-amber-950 tabular-nums">
+                        {formatCurrency(totalSupplierPayablesAllTime)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
             )}
-          </h3>
-          {vendorOutstandingList.length === 0 ? (
-            <p className="text-[11px] text-slate-500 italic">
-              {t("No supplier payable balances found.", "ምንም ያልተከፈለ የአቅራቢ ዕዳ የለም።")}
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-2.5">
-              {vendorOutstandingList.map((v, i) => (
-                <div
-                  key={i}
-                  className="p-3 rounded border border-amber-300 bg-white space-y-1.5 print:break-inside-avoid"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <span className="font-bold text-slate-900 text-xs">{v.name}</span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[10px] text-slate-500 block">
-                        {t("Payable Due", "ቀሪ ዕዳ")}
-                      </span>
-                      <span className="text-sm font-mono font-black text-amber-950 tabular-nums">
-                        {formatCurrency(v.balance)}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="pt-1 border-t border-slate-100 text-[11px] text-slate-700">
-                    <span className="text-[10px] font-bold text-slate-600 block uppercase">
-                      {t("Credit Items / Deliveries Owed:", "ያልተከፈሉ ዕቃዎች / ማድረሻዎች:")}
-                    </span>
-                    <div className="flex flex-wrap gap-1 mt-0.5">
-                      {v.items.map((it, idx) => (
-                        <span
-                          key={idx}
-                          className="inline-block bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded text-[10px] font-mono"
-                        >
-                          {it.label}: {formatNumber(it.quantity)} {it.unit} (
-                          {formatCurrency(it.cost)})
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+          </div>
         </div>
       </section>
 
@@ -1562,6 +1568,38 @@ export function WeeklyReportView({
             </div>
           </div>
 
+          {/* Cement Cost per Block */}
+          <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                {t("Cement Cost / Block", "የሲሚንቶ ወጪ / ብሎክ")}
+              </span>
+              <p className="text-lg sm:text-xl font-mono font-black tabular-nums text-slate-900 mt-1">
+                {unitEconomics.cementCostPerBlock !== null
+                  ? formatCurrency(unitEconomics.cementCostPerBlock)
+                  : "—"}
+              </p>
+            </div>
+            <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
+              {unitEconomics.cementCostPerBlock !== null ? (
+                unitEconomics.effectiveCementCostPerBag !== null ? (
+                  <span>
+                    {formatNumber(report.production.cementBagsUsed)} {t("bags", "ከረጢት")} ×{" "}
+                    {formatCurrency(unitEconomics.effectiveCementCostPerBag)} ÷{" "}
+                    {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                  </span>
+                ) : (
+                  <span>
+                    {formatCurrency(report.cementPurchases.totalCost)} ÷{" "}
+                    {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                  </span>
+                )
+              ) : (
+                <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
+              )}
+            </div>
+          </div>
+
           {/* Labour per block */}
           <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
             <div>
@@ -1577,7 +1615,7 @@ export function WeeklyReportView({
             <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
               {unitEconomics.labourPerBlock !== null ? (
                 <span>
-                  {formatCurrency(report.labourPayments.totalAmount)} ÷{" "}
+                  {formatCurrency(report.labourPayments.factoryLabourAmount)} ÷{" "}
                   {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
                 </span>
               ) : (
@@ -1586,7 +1624,79 @@ export function WeeklyReportView({
             </div>
           </div>
 
-          {/* Expense per block */}
+          {/* Office Admin Salary per block */}
+          <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                {t("Salary / Block", "የቢሮ ደመወዝ / ብሎክ")}
+              </span>
+              <p className="text-lg sm:text-xl font-mono font-black tabular-nums text-slate-900 mt-1">
+                {unitEconomics.officeAdminSalaryPerBlock !== null
+                  ? formatCurrency(unitEconomics.officeAdminSalaryPerBlock)
+                  : "—"}
+              </p>
+            </div>
+            <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
+              {unitEconomics.officeAdminSalaryPerBlock !== null ? (
+                <span>
+                  {formatCurrency(report.labourPayments.officeAdminSalaryAmount)} ÷{" "}
+                  {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                </span>
+              ) : (
+                <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Electricity per block */}
+          <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                {t("Electricity / Block", "የኤሌክትሪክ ወጪ / ብሎክ")}
+              </span>
+              <p className="text-lg sm:text-xl font-mono font-black tabular-nums text-slate-900 mt-1">
+                {unitEconomics.electricityPerBlock !== null
+                  ? formatCurrency(unitEconomics.electricityPerBlock)
+                  : "—"}
+              </p>
+            </div>
+            <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
+              {unitEconomics.electricityPerBlock !== null ? (
+                <span>
+                  {formatCurrency(report.expenses.electricityAmount)} ÷{" "}
+                  {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                </span>
+              ) : (
+                <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Land Rent per block */}
+          <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                {t("Land Rent / Block", "የመሬት ኪራይ / ብሎክ")}
+              </span>
+              <p className="text-lg sm:text-xl font-mono font-black tabular-nums text-slate-900 mt-1">
+                {unitEconomics.landRentPerBlock !== null
+                  ? formatCurrency(unitEconomics.landRentPerBlock)
+                  : "—"}
+              </p>
+            </div>
+            <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
+              {unitEconomics.landRentPerBlock !== null ? (
+                <span>
+                  {formatCurrency(report.expenses.landRentAmount)} ÷{" "}
+                  {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                </span>
+              ) : (
+                <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Remaining Expense per block */}
           <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
             <div>
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
@@ -1601,7 +1711,31 @@ export function WeeklyReportView({
             <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
               {unitEconomics.expensePerBlock !== null ? (
                 <span>
-                  {formatCurrency(report.expenses.totalAmount)} ÷{" "}
+                  {formatCurrency(report.expenses.remainingAmount)} ÷{" "}
+                  {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
+                </span>
+              ) : (
+                <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Tax per block */}
+          <div className="p-3.5 rounded border border-slate-300 bg-slate-50 flex flex-col justify-between">
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                {t("Tax / Block", "ታክስ / ብሎክ")}
+              </span>
+              <p className="text-lg sm:text-xl font-mono font-black tabular-nums text-slate-900 mt-1">
+                {unitEconomics.taxPerBlock !== null
+                  ? formatCurrency(unitEconomics.taxPerBlock)
+                  : "—"}
+              </p>
+            </div>
+            <div className="mt-2 pt-2 border-t border-slate-200 text-[11px] text-slate-600 font-mono tabular-nums">
+              {unitEconomics.taxPerBlock !== null ? (
+                <span>
+                  {formatCurrency(report.taxSettlements.totalAmount)} ÷{" "}
                   {formatNumber(report.production.goodBlocks)} {t("good blk", "ጤናማ ብሎክ")}
                 </span>
               ) : (
@@ -1611,7 +1745,7 @@ export function WeeklyReportView({
           </div>
 
           {/* Total Cost per Block */}
-          <div className="p-3.5 rounded border border-slate-900 bg-white flex flex-col justify-between sm:col-span-2 lg:col-span-2 print:col-span-2">
+          <div className="p-3.5 rounded border border-slate-900 bg-white flex flex-col justify-between">
             <div>
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
                 {t("Total Cost / Block", "ጠቅላላ ወጪ / ብሎክ")}
@@ -1625,10 +1759,17 @@ export function WeeklyReportView({
             <div className="mt-2 pt-2 border-t border-slate-200 text-[10px] text-slate-600 font-mono tabular-nums">
               {unitEconomics.totalCostPerBlock !== null ? (
                 <span>
-                  {t("Cem", "ሲሚንቶ")} {formatCurrency(unitEconomics.cementCostPerBlock || 0)} +{" "}
-                  {t("Pum", "ፑምሚስ")} {formatCurrency(unitEconomics.pumiceCostPerBlock || 0)} +{" "}
-                  {t("Lab", "ጉልበት")} {formatCurrency(unitEconomics.labourPerBlock || 0)} +{" "}
-                  {t("Exp", "ወጪ")} {formatCurrency(unitEconomics.expensePerBlock || 0)}
+                  {t("Cem", "ሲሚ")} {formatCurrency(unitEconomics.cementCostPerBlock || 0)} +{" "}
+                  {t("Pum", "ፑም")} {formatCurrency(unitEconomics.pumiceCostPerBlock || 0)} +{" "}
+                  {t("Lab", "ጉል")} {formatCurrency(unitEconomics.labourPerBlock || 0)} +{" "}
+                  {t("Sal", "ደመ")} {formatCurrency(unitEconomics.officeAdminSalaryPerBlock || 0)} +{" "}
+                  {t("Elec", "ኤሌ")} {formatCurrency(unitEconomics.electricityPerBlock || 0)} +{" "}
+                  {t("Rent", "ኪራ")} {formatCurrency(unitEconomics.landRentPerBlock || 0)} +{" "}
+                  {t("Exp", "ወጪ")} {formatCurrency(unitEconomics.expensePerBlock || 0)} +{" "}
+                  {(unitEconomics.vatPurchasePerBlock || 0) > 0
+                    ? `${t("VAT Pur", "ቫት ግዢ")} ${formatCurrency(unitEconomics.vatPurchasePerBlock || 0)} + `
+                    : ""}
+                  {t("Tax", "ታክስ")} {formatCurrency(unitEconomics.taxPerBlock || 0)}
                 </span>
               ) : (
                 <span>{t("No production blocks recorded", "የተመረተ ብሎክ አልተመዘገበም")}</span>
@@ -2532,9 +2673,22 @@ export function WeeklyReportView({
                             {report.sales.invoicesCount} {t("sales", "ሽያጮች")})
                           </td>
                           <td className="p-1.5 text-right font-mono font-bold">
-                            +{formatCurrency(profitLoss.revenue)}
+                            +{formatCurrency(profitLoss.blockSalesRevenue)}
                           </td>
                         </tr>
+                        {profitLoss.manualVatRevenue > 0 && (
+                          <tr>
+                            <td className="p-1.5 font-bold border-r border-slate-300">
+                              {t("Manual VAT Sales (+)", "ማኑዋል የቫት ሽያጭ (+)")}
+                            </td>
+                            <td className="p-1.5 font-mono border-r border-slate-300">
+                              {report.manualVatSales.count} {t("VAT entries", "የቫት መዝገቦች")}
+                            </td>
+                            <td className="p-1.5 text-right font-mono font-bold">
+                              +{formatCurrency(profitLoss.manualVatRevenue)}
+                            </td>
+                          </tr>
+                        )}
                         <tr>
                           <td className="p-1.5 font-semibold border-r border-slate-300">
                             {t("Cement Purchases (-)", "የሲሚንቶ ግዢ (-)")}
@@ -2597,6 +2751,30 @@ export function WeeklyReportView({
                             -{formatCurrency(profitLoss.expenseCost)}
                           </td>
                         </tr>
+                        {profitLoss.vatPurchaseCost > 0 && (
+                          <tr>
+                            <td className="p-1.5 font-semibold border-r border-slate-300">
+                              {t("VAT Purchases (-)", "የቫት ግዢዎች (-)")}
+                            </td>
+                            <td className="p-1.5 font-mono border-r border-slate-300">
+                              {report.vatPurchases.paidCount} {t("paid VAT purchases", "የተከፈሉ የቫት ግዢዎች")}
+                            </td>
+                            <td className="p-1.5 text-right font-mono">
+                              -{formatCurrency(profitLoss.vatPurchaseCost)}
+                            </td>
+                          </tr>
+                        )}
+                        <tr>
+                          <td className="p-1.5 font-semibold border-r border-slate-300">
+                            {t("Government Tax (-)", "የመንግስት ታክስ (-)")}
+                          </td>
+                          <td className="p-1.5 font-mono border-r border-slate-300">
+                            {report.taxSettlements.count} {t("tax payments", "የታክስ ክፍያዎች")}
+                          </td>
+                          <td className="p-1.5 text-right font-mono">
+                            -{formatCurrency(profitLoss.taxCost)}
+                          </td>
+                        </tr>
                       </tbody>
                       <tfoot className="border-t-2 border-slate-900 font-black">
                         <tr>
@@ -2651,73 +2829,55 @@ export function WeeklyReportView({
                       </tbody>
                     </table>
 
-                    {customerOutstandingList.length > 0 && (
-                      <table className="w-full text-[11px] border border-slate-900">
-                        <thead className="border-b border-slate-900 font-black uppercase text-[10px]">
-                          <tr>
-                            <th className="p-1.5 text-left border-r border-slate-300">
-                              {t("Customer Name", "የደንበኛ ስም")}
-                            </th>
-                            <th className="p-1.5 text-left border-r border-slate-300">
-                              {t("HCB Types Owed", "ያልተከፈሉ የብሎክ ዓይነቶች")}
-                            </th>
-                            <th className="p-1.5 text-right">{t("Balance Due", "ቀሪ ሒሳብ")}</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-300">
-                          {customerOutstandingList.map((c) => (
-                            <tr key={`p-cust-${c.id}`}>
-                              <td className="p-1.5 font-bold border-r border-slate-300">
-                                {c.name}
-                                {c.phone ? ` (${c.phone})` : ""}
-                              </td>
-                              <td className="p-1.5 font-mono border-r border-slate-300">
-                                {c.hcbBreakdown
-                                  .map((it) => `${it.code} (${it.name}): ${formatNumber(it.quantity)} ${blkUnit}`)
-                                  .join(" · ")}
-                              </td>
-                              <td className="p-1.5 text-right font-mono font-bold">
-                                {formatCurrency(c.balance)}
-                              </td>
+                    <div className="grid grid-cols-2 gap-2">
+                      {customerOutstandingList.length > 0 && (
+                        <table className="w-full text-[11px] border border-slate-900">
+                          <thead className="border-b border-slate-900 font-black uppercase text-[10px]">
+                            <tr>
+                              <th className="p-1.5 text-left border-r border-slate-300">
+                                {t("Customer Name", "የደንበኛ ስም")}
+                              </th>
+                              <th className="p-1.5 text-right">{t("Total Balance", "ጠቅላላ ቀሪ ሒሳብ")}</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
+                          </thead>
+                          <tbody className="divide-y divide-slate-300">
+                            {customerOutstandingList.map((c) => (
+                              <tr key={`p-cust-${c.id}`}>
+                                <td className="p-1.5 font-bold border-r border-slate-300">
+                                  {c.name}
+                                </td>
+                                <td className="p-1.5 text-right font-mono font-bold">
+                                  {formatCurrency(c.balance)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
 
-                    {vendorOutstandingList.length > 0 && (
-                      <table className="w-full text-[11px] border border-slate-900">
-                        <thead className="border-b border-slate-900 font-black uppercase text-[10px]">
-                          <tr>
-                            <th className="p-1.5 text-left border-r border-slate-300">
-                              {t("Vendor / Supplier", "አቅራቢ")}
-                            </th>
-                            <th className="p-1.5 text-left border-r border-slate-300">
-                              {t("Unpaid Credit Items", "ያልተከፈሉ ዕቃዎች")}
-                            </th>
-                            <th className="p-1.5 text-right">{t("Payable Due", "ቀሪ ዕዳ")}</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-300">
-                          {vendorOutstandingList.map((v, idx) => (
-                            <tr key={`p-vend-${idx}`}>
-                              <td className="p-1.5 font-bold border-r border-slate-300">{v.name}</td>
-                              <td className="p-1.5 font-mono border-r border-slate-300">
-                                {v.items
-                                  .map(
-                                    (it) =>
-                                      `${it.label}: ${formatNumber(it.quantity)} ${it.unit} (${formatCurrency(it.cost)})`
-                                  )
-                                  .join(" · ")}
-                              </td>
-                              <td className="p-1.5 text-right font-mono font-bold">
-                                {formatCurrency(v.balance)}
-                              </td>
+                      {vendorOutstandingList.length > 0 && (
+                        <table className="w-full text-[11px] border border-slate-900">
+                          <thead className="border-b border-slate-900 font-black uppercase text-[10px]">
+                            <tr>
+                              <th className="p-1.5 text-left border-r border-slate-300">
+                                {t("Supplier Name", "የአቅራቢ ስም")}
+                              </th>
+                              <th className="p-1.5 text-right">{t("Total Balance", "ጠቅላላ ቀሪ ዕዳ")}</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
+                          </thead>
+                          <tbody className="divide-y divide-slate-300">
+                            {vendorOutstandingList.map((v, idx) => (
+                              <tr key={`p-vend-${idx}`}>
+                                <td className="p-1.5 font-bold border-r border-slate-300">{v.name}</td>
+                                <td className="p-1.5 text-right font-mono font-bold">
+                                  {formatCurrency(v.balance)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
                   </div>
 
                   {/* 3. Unit Economics & Selling Price Profitability */}
@@ -2794,15 +2954,51 @@ export function WeeklyReportView({
                               : "—"}
                           </td>
                           <td className="p-1.5 font-bold border-r border-slate-300">
-                            {t("Labour / Block", "የጉልበት ወጪ / ብሎክ")}
+                            {t("Cement Cost / Block", "የሲሚንቶ ወጪ / ብሎክ")}
                           </td>
                           <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.cementCostPerBlock !== null
+                              ? formatCurrency(unitEconomics.cementCostPerBlock)
+                              : "—"}
+                          </td>
+                        </tr>
+                        <tr className="border-b border-slate-300">
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Labour / Block", "የጉልበት ወጪ / ብሎክ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold border-r border-slate-400">
                             {unitEconomics.labourPerBlock !== null
                               ? formatCurrency(unitEconomics.labourPerBlock)
                               : "—"}
                           </td>
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Salary / Block", "የቢሮ ደመወዝ / ብሎክ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.officeAdminSalaryPerBlock !== null
+                              ? formatCurrency(unitEconomics.officeAdminSalaryPerBlock)
+                              : "—"}
+                          </td>
                         </tr>
-                        <tr>
+                        <tr className="border-b border-slate-300">
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Electricity / Block", "የኤሌክትሪክ ወጪ / ብሎክ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold border-r border-slate-400">
+                            {unitEconomics.electricityPerBlock !== null
+                              ? formatCurrency(unitEconomics.electricityPerBlock)
+                              : "—"}
+                          </td>
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Land Rent / Block", "የመሬት ኪራይ / ብሎክ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.landRentPerBlock !== null
+                              ? formatCurrency(unitEconomics.landRentPerBlock)
+                              : "—"}
+                          </td>
+                        </tr>
+                        <tr className="border-b border-slate-300">
                           <td className="p-1.5 font-bold border-r border-slate-300">
                             {t("Expense / Block", "ሌላ ወጪ / ብሎክ")}
                           </td>
@@ -2812,11 +3008,47 @@ export function WeeklyReportView({
                               : "—"}
                           </td>
                           <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Tax / Block", "ታክስ / ብሎክ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.taxPerBlock !== null
+                              ? formatCurrency(unitEconomics.taxPerBlock)
+                              : "—"}
+                          </td>
+                        </tr>
+                        <tr className="border-b border-slate-300">
+                          <td className="p-1.5 font-bold border-r border-slate-300">
                             {t("Total Cost / Block", "ጠቅላላ ወጪ / ብሎክ")}
                           </td>
-                          <td className="p-1.5 font-mono font-black">
+                          <td className="p-1.5 font-mono font-black border-r border-slate-400">
                             {unitEconomics.totalCostPerBlock !== null
                               ? formatCurrency(unitEconomics.totalCostPerBlock)
+                              : "—"}
+                          </td>
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Avg Selling Price (Sales)", "አማካይ የሽያጭ ዋጋ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.avgSellingPrice !== null
+                              ? formatCurrency(unitEconomics.avgSellingPrice)
+                              : "—"}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Break-Even Price", "ያለኪሳራ መሸጫ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold border-r border-slate-400">
+                            {unitEconomics.breakEvenSellingPrice !== null
+                              ? formatCurrency(unitEconomics.breakEvenSellingPrice)
+                              : "—"}
+                          </td>
+                          <td className="p-1.5 font-bold border-r border-slate-300">
+                            {t("Target Price (20% Margin)", "የ20% ትርፍ ዒላማ")}
+                          </td>
+                          <td className="p-1.5 font-mono font-bold">
+                            {unitEconomics.targetPrice20PctMargin !== null
+                              ? formatCurrency(unitEconomics.targetPrice20PctMargin)
                               : "—"}
                           </td>
                         </tr>

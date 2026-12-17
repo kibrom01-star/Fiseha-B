@@ -30,7 +30,7 @@ namespace FISEHA.Desktop
 
             this.Width = 1366;
             this.Height = 860;
-            this.MinimumSize = new Size(1024, 700);
+            this.MinimumSize = new Size(420, 480);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.ShowInTaskbar = true;
 
@@ -169,6 +169,7 @@ namespace FISEHA.Desktop
         public void ConfirmCloseFromBridge()
         {
             _isClosingConfirmed = true;
+            _dbManager.CreateAutoBackup();
             this.Close();
         }
 
@@ -195,6 +196,7 @@ namespace FISEHA.Desktop
             if (result == DialogResult.Yes)
             {
                 _isClosingConfirmed = true;
+                _dbManager.CreateAutoBackup();
             }
             else
             {

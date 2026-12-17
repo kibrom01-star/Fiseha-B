@@ -710,9 +710,9 @@ export function FloatingCalculator() {
   // Minimized Draggable Button
   if (!isOpen) {
     const hasNonZeroValue = displayValue !== "0" && displayValue !== "Error";
-    const minPosStyle: React.CSSProperties = minPosition
+    const minPosStyle: React.CSSProperties | undefined = minPosition
       ? { left: `${minPosition.x}px`, top: `${minPosition.y}px` }
-      : { right: "16px", bottom: "16px" };
+      : undefined;
     return (
       <button
         ref={minimizedRef}
@@ -729,7 +729,9 @@ export function FloatingCalculator() {
         style={minPosStyle}
         title={`Drag to move · Click to open Calculator (${toggleShortcutHint})`}
         aria-label="Open Floating Calculator"
-        className="fixed z-[70] print:hidden no-print inline-flex items-center gap-2 px-3.5 py-2 rounded border border-slate-700 bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-grab active:cursor-grabbing touch-none select-none whitespace-nowrap focus-visible:outline-2 focus-visible:outline-slate-900"
+        className={`fixed z-[70] print:hidden no-print inline-flex items-center gap-2 px-3.5 py-2 rounded border border-slate-700 bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-grab active:cursor-grabbing touch-none select-none whitespace-nowrap focus-visible:outline-2 focus-visible:outline-slate-900 ${
+          minPosition ? "" : "right-4 bottom-[68px] sm:bottom-4"
+        }`}
       >
         <svg
           width="14"

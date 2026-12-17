@@ -87,93 +87,105 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "fc7045319218e121e8a484ed4993add4"
   }, {
     "url": "index.html",
-    "revision": "d4e092477db8636a3afacc059b16b148"
+    "revision": "47b2c4970c4af9291ced5628bd0325bf"
   }, {
     "url": "apple-touch-icon.png",
     "revision": "69177ee73725017581adb8f679d0ad9c"
   }, {
-    "url": "assets/priceChange-D5cqnwdE.js",
+    "url": "assets/priceChange-B_bfDALp.js",
     "revision": null
   }, {
-    "url": "assets/index-zmalQPrQ.js",
+    "url": "assets/index-wKo8L5vY.js",
     "revision": null
   }, {
-    "url": "assets/index-CxDb50sf.css",
+    "url": "assets/index-4gwq39Fm.css",
     "revision": null
   }, {
-    "url": "assets/entitySuggestions-CXm6opBQ.js",
+    "url": "assets/entitySuggestions-Cv8RO1gC.js",
     "revision": null
   }, {
-    "url": "assets/SettingsView-Cswf5-uz.js",
+    "url": "assets/bankStatement-D6_tPtaB.js",
     "revision": null
   }, {
-    "url": "assets/SalesView-DlCh3G8V.js",
+    "url": "assets/TaxLedgerView-BHk_m0PQ.js",
     "revision": null
   }, {
-    "url": "assets/PumicePurchaseView-CV0dkD4U.js",
+    "url": "assets/SettingsView-1FKhB3KY.js",
     "revision": null
   }, {
-    "url": "assets/ProformaInvoicesView-CiFs9e_K.js",
+    "url": "assets/SalesView-DcfvoUw7.js",
     "revision": null
   }, {
-    "url": "assets/ProductionView-BVjI-h69.js",
+    "url": "assets/PumicePurchaseView-6gdG7m-a.js",
     "revision": null
   }, {
-    "url": "assets/PriceCalculatorView-oUgru83Q.js",
+    "url": "assets/ProformaInvoicesView-CorxbE9P.js",
     "revision": null
   }, {
-    "url": "assets/Pagination-CFnZUDLk.js",
+    "url": "assets/ProductionView-lhpKwUp4.js",
     "revision": null
   }, {
-    "url": "assets/PageHeader-c86WDrz9.js",
+    "url": "assets/PriceCalculatorView-Cz0r7XSM.js",
     "revision": null
   }, {
-    "url": "assets/OrdersManagementView-7sYnLMRO.js",
+    "url": "assets/PaymentMethodSelect-rpKS5Ahi.js",
     "revision": null
   }, {
-    "url": "assets/OfficialLettersView-BTeAqBRE.js",
+    "url": "assets/Pagination-l46ttJAE.js",
     "revision": null
   }, {
-    "url": "assets/MaterialStockView-BLESIWp3.js",
+    "url": "assets/PageHeader-Cicn9J7l.js",
     "revision": null
   }, {
-    "url": "assets/MaterialPurchaseView-Bo_Cl8T9.js",
+    "url": "assets/OrdersManagementView-B3us5Twf.js",
     "revision": null
   }, {
-    "url": "assets/MachinesView-CyJtRuzw.js",
+    "url": "assets/OfficialLettersView-Bm0uzrIn.js",
     "revision": null
   }, {
-    "url": "assets/LabourPayrollView-B0GXCAfF.js",
+    "url": "assets/MaterialStockView-BhhTrRrm.js",
     "revision": null
   }, {
-    "url": "assets/HcbStockView-ChYpnJWS.js",
+    "url": "assets/MaterialPurchaseView-v7pbsWce.js",
     "revision": null
   }, {
-    "url": "assets/FinancialSummaryView-yP5reFAG.js",
+    "url": "assets/MachinesView-BCDtbbY_.js",
     "revision": null
   }, {
-    "url": "assets/ExpensesView-DyWh_Qo6.js",
+    "url": "assets/LabourPayrollView-CCJg4Cy8.js",
     "revision": null
   }, {
-    "url": "assets/EmptyState-DtnJBL6Q.js",
+    "url": "assets/HcbStockView-Cjj9F8H_.js",
     "revision": null
   }, {
-    "url": "assets/DispatchesView-CbdIlvWd.js",
+    "url": "assets/FinancialSummaryView-DSnArPta.js",
     "revision": null
   }, {
-    "url": "assets/CustomersView-Cndjx6xj.js",
+    "url": "assets/ExpensesView-Cz_x_jyc.js",
     "revision": null
   }, {
-    "url": "assets/ConfirmDialog-CVzCUE_0.js",
+    "url": "assets/EmptyState-Cx5kdWzg.js",
     "revision": null
   }, {
-    "url": "assets/CementOtherUseView-xnvJGuc9.js",
+    "url": "assets/DispatchesView-CJv6wnBx.js",
     "revision": null
   }, {
-    "url": "assets/Button-B3jzu1dE.js",
+    "url": "assets/CustomersView-BAFahhMF.js",
     "revision": null
   }, {
-    "url": "assets/Badge-DRHcIjac.js",
+    "url": "assets/ConvertToTaxSaleModal-B4KK4P4A.js",
+    "revision": null
+  }, {
+    "url": "assets/ConfirmDialog-BDvHs3n6.js",
+    "revision": null
+  }, {
+    "url": "assets/CementOtherUseView-xRDMmoK3.js",
+    "revision": null
+  }, {
+    "url": "assets/Button-D9nwrwJ5.js",
+    "revision": null
+  }, {
+    "url": "assets/Badge-Bbp5AsfM.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",

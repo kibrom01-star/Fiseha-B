@@ -1,7 +1,11 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { notifySuccess } from "./notify";
-import { formatEthiopianDate } from "./ethiopianCalendar";
+import {
+  ETHIOPIAN_MONTHS,
+  formatEthiopianDate,
+  toEthiopianDate,
+} from "./ethiopianCalendar";
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
@@ -28,16 +32,93 @@ export function formatCurrency(amount: number | string | undefined | null, curre
   })}`;
 }
 
+export interface SaleTaxBreakdown {
+  grossTotal: number;
+  beforeVat: number;
+  vatAmount: number;
+  whtAmount: number;
+  netTotal: number;
+}
+
+export const WHT_BEFORE_VAT_THRESHOLD = 20000;
+
+function roundCurrency2(value: number): number {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+export function isBeforeVatWhtEligible(grossTotal: number, withVat?: boolean): boolean {
+  const gross = Math.max(0, Number(grossTotal) || 0);
+  if (!withVat || gross <= 0) return false;
+  return roundCurrency2(gross / 1.15) >= WHT_BEFORE_VAT_THRESHOLD;
+}
+
+export function calculateSaleTaxBreakdown(
+  grossTotal: number,
+  withVat?: boolean,
+  withWht?: boolean
+): SaleTaxBreakdown {
+  const gross = Math.max(0, Number(grossTotal) || 0);
+  if (!withVat || gross <= 0) {
+    const rounded = roundCurrency2(gross);
+    return {
+      grossTotal: rounded,
+      beforeVat: rounded,
+      vatAmount: 0,
+      whtAmount: 0,
+      netTotal: rounded,
+    };
+  }
+  const beforeVat = gross / 1.15;
+  const vatAmount = gross - beforeVat;
+  const eligibleForWht = Boolean(withVat && withWht && roundCurrency2(beforeVat) >= WHT_BEFORE_VAT_THRESHOLD);
+  const whtAmount = eligibleForWht ? roundCurrency2(beforeVat * 0.03) : 0;
+  const netTotal = Math.max(0, roundCurrency2(gross - whtAmount));
+  return {
+    grossTotal: roundCurrency2(gross),
+    beforeVat: roundCurrency2(beforeVat),
+    vatAmount: roundCurrency2(vatAmount),
+    whtAmount,
+    netTotal,
+  };
+}
+
 export function getSaleNetRevenue(sale: { total_price?: number; with_vat?: boolean }): number {
   return Number(sale.total_price) || 0;
 }
 
-export function getSaleVatAmount(_sale: { total_price?: number; with_vat?: boolean }): number {
-  return 0;
+export function getSaleWhtAmount(sale: {
+  total_price?: number;
+  with_vat?: boolean;
+  with_wht?: boolean;
+  wht_amount?: number;
+  tax_batch_id?: string;
+}): number {
+  if (!sale.with_vat || !sale.with_wht) return 0;
+  const net = Number(sale.total_price) || 0;
+  const explicit = Number(sale.wht_amount);
+  if (Number.isFinite(explicit) && explicit > 0) {
+    if (!sale.tax_batch_id && net > 0) {
+      const beforeVat = roundCurrency2((net + explicit) / 1.15);
+      if (beforeVat < WHT_BEFORE_VAT_THRESHOLD) return 0;
+    }
+    return roundCurrency2(explicit);
+  }
+  if (net <= 0) return 0;
+  const recoveredBeforeVat = roundCurrency2(net / 1.12);
+  if (recoveredBeforeVat < WHT_BEFORE_VAT_THRESHOLD) return 0;
+  return roundCurrency2((net * 0.03) / 1.12);
 }
 
-export function getSaleWhtAmount(_sale: { total_price?: number; with_vat?: boolean; with_wht?: boolean; wht_amount?: number }): number {
-  return 0;
+export function getSaleVatAmount(sale: {
+  total_price?: number;
+  with_vat?: boolean;
+  with_wht?: boolean;
+  wht_amount?: number;
+  tax_batch_id?: string;
+}): number {
+  if (!sale.with_vat) return 0;
+  const gross = (Number(sale.total_price) || 0) + getSaleWhtAmount(sale);
+  return roundCurrency2((gross * 15) / 115);
 }
 
 export function formatNumber(n: number | string | undefined | null): string {
@@ -116,6 +197,18 @@ export function formatDateWithDay(dateStr: string | undefined | null): string {
   if (formatted === "-") return "-";
   const day = getShortDayName(dateStr);
   return day ? `${formatted}, ${day}` : formatted;
+}
+
+export function formatShortDateWithDay(dateStr: string | undefined | null): string {
+  if (!dateStr) return "-";
+  try {
+    const eth = toEthiopianDate(dateStr);
+    const mInfo = ETHIOPIAN_MONTHS[eth.month - 1] || ETHIOPIAN_MONTHS[0];
+    const day = getShortDayName(dateStr);
+    return day ? `${mInfo.shortEn} ${eth.day}, ${day}` : `${mInfo.shortEn} ${eth.day}`;
+  } catch {
+    return dateStr;
+  }
 }
 
 export function formatDateTime(dateStr: string | undefined | null): string {
@@ -197,24 +290,65 @@ export function getSundayToSaturdayWeek(targetDate?: Date | string): {
   };
 }
 
+export interface CustomerPrefixRef {
+  id?: string;
+  name?: string;
+  invoice_prefix?: string;
+}
+
+function cleanInvoicePrefix(rawPrefix?: string | null): string {
+  return String(rawPrefix || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 8);
+}
+
 /**
- * Extracts the uppercase 3-letter prefix from a buyer/customer name for sales & dispatch invoice numbers
- * (e.g. "Sante Construction" -> "SAN", "Midroc" -> "MID"). Falls back to "INV" if empty.
+ * Resolves the delivery document prefix for a buyer/customer:
+ * - If an explicit customer `invoice_prefix` exception is configured (e.g. "SAN" or "MID"), returns it.
+ * - Built-in exception: San / Sante buyers default to "SAN" unless overridden.
+ * - All other buyers without an exception use normal "GDN".
  */
-export function getCustomerInvoicePrefix(buyerName?: string | null): string {
-  const raw = String(buyerName || "").trim();
-  if (!raw) return "INV";
-  const latinOnly = raw.replace(/[^a-zA-Z0-9]/g, "");
-  if (latinOnly.length > 0) {
-    return latinOnly.slice(0, 3).toUpperCase();
+export function getCustomerInvoicePrefix(
+  buyerName?: string | null,
+  customerOrList?: string | CustomerPrefixRef | CustomerPrefixRef[] | null
+): string {
+  if (typeof customerOrList === "string") {
+    const explicit = cleanInvoicePrefix(customerOrList);
+    if (explicit) return explicit;
+  } else if (customerOrList && !Array.isArray(customerOrList) && typeof customerOrList === "object") {
+    const explicit = cleanInvoicePrefix(customerOrList.invoice_prefix);
+    if (explicit) return explicit;
   }
-  const nonSpace = raw.replace(/\s+/g, "");
-  return nonSpace ? nonSpace.slice(0, 3).toUpperCase() : "INV";
+
+  const rawName = String(
+    buyerName ||
+      (customerOrList && !Array.isArray(customerOrList) && typeof customerOrList === "object"
+        ? customerOrList.name
+        : "") ||
+      ""
+  ).trim();
+
+  if (Array.isArray(customerOrList) && rawName) {
+    const targetKey = normalizeEntityKey(rawName);
+    const matched = customerOrList.find((c) => normalizeEntityKey(c.name) === targetKey);
+    if (matched) {
+      const explicit = cleanInvoicePrefix(matched.invoice_prefix);
+      if (explicit) return explicit;
+    }
+  }
+
+  if (/^san(?:te)?(?:\b|[^a-z])/i.test(rawName)) {
+    return "SAN";
+  }
+
+  return "GDN";
 }
 
 /**
  * Generates the next sequential code formatted starting from 001.
- * e.g. ORD-001, INV-001, SAN-001, PUR-001, RCPT-001
+ * e.g. ORD-001, GDN-001, SAN-001, PUR-001, RCPT-001
  */
 export function getNextSequentialCode(
   existingCodes: (string | undefined | null)[],
@@ -226,8 +360,8 @@ export function getNextSequentialCode(
   for (const code of existingCodes) {
     if (!code) continue;
     const trimmed = String(code).trim();
-    // Check direct pattern like ORD-001, SAN-001, SAN- 001, or ORD-1
-    const directRegex = new RegExp(`^${escapedPrefix}-\\s*(\\d+)$`, "i");
+    // Check direct pattern like ORD-001, SAN-001, FS-000001, FS 000001, or ORD-1
+    const directRegex = new RegExp(`^${escapedPrefix}[-\\s]*(\\d+)$`, "i");
     const mDirect = trimmed.match(directRegex);
     if (mDirect) {
       const n = parseInt(mDirect[1], 10);
@@ -246,7 +380,7 @@ export function getNextSequentialCode(
     if (trimmed.toUpperCase().startsWith(prefix.toUpperCase())) {
       const digits = trimmed.replace(/\D/g, "");
       const n = parseInt(digits, 10);
-      if (!isNaN(n) && n > maxNum && n < 100000) maxNum = n;
+      if (!isNaN(n) && n > maxNum && n < 10000000) maxNum = n;
     }
   }
   const nextNum = maxNum + 1;
@@ -254,16 +388,56 @@ export function getNextSequentialCode(
 }
 
 /**
- * Generates the next sequential sales/dispatch invoice number prefixed with the first 3 letters
- * of the buyer/customer's name (e.g. SAN-001, SAN-002).
+ * Generates the next sequential FS number in uniform "FS-000001" format
+ * across Direct Sales, Order Dispatches, and Manual VAT Sales.
+ */
+export function getNextFsNumber(
+  sales: Array<{ fs_no?: string | null }> = [],
+  orders: Array<{ fs_no?: string | null; dispatches?: Array<{ fs_no?: string | null }> }> = [],
+  manualVatSales: Array<{ fs_no?: string | null; invoice_no?: string | null }> = []
+): string {
+  const existingFs = [
+    ...sales.map((s) => s.fs_no),
+    ...orders.flatMap((o) => [
+      o.fs_no,
+      ...((o.dispatches || []).map((d) => d.fs_no)),
+    ]),
+    ...manualVatSales.flatMap((m) => [m.fs_no, m.invoice_no]),
+  ].filter((v): v is string => {
+    const trimmed = String(v || "").trim();
+    return Boolean(trimmed && trimmed.toUpperCase() !== "FS 000000" && trimmed.toUpperCase() !== "FS-000000");
+  });
+  return getNextSequentialCode(existingFs, "FS", 6);
+}
+
+/**
+ * Generates the next sequential sales/dispatch delivery note number using normal "GDN"
+ * or the customer's exception prefix (e.g. SAN-001, SAN-002).
  */
 export function getNextCustomerInvoiceNumber(
   existingInvoiceNos: (string | undefined | null)[],
   buyerName?: string | null,
-  minDigits: number = 3
+  minDigits: number = 3,
+  customerOrList?: string | CustomerPrefixRef | CustomerPrefixRef[] | null
 ): string {
-  const prefix = getCustomerInvoicePrefix(buyerName);
+  const prefix = getCustomerInvoicePrefix(buyerName, customerOrList);
   return getNextSequentialCode(existingInvoiceNos, prefix, minDigits);
+}
+
+/**
+ * Normalizes legacy default delivery document numbers (e.g. "INV-001" -> "GDN-001", "DEL-INV" -> "GDN")
+ * while preserving customer exception prefixes (e.g. "SAN-001"), manual VAT invoices ("M-INV-001"),
+ * and deposit entries ("DEP-001").
+ */
+export function toGdnDocumentNumber(code?: string | null): string {
+  const raw = String(code || "").trim();
+  if (!raw) return "";
+  if (/^(?:DEL-)?INV$/i.test(raw)) return "GDN";
+  const match = raw.match(/^INV-(\s*\d+.*)$/i);
+  if (match) {
+    return `GDN-${match[1].trim()}`;
+  }
+  return raw;
 }
 
 /**

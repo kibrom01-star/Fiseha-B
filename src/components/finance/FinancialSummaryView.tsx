@@ -1,38 +1,52 @@
 import { useState, useMemo, useEffect } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useData } from "../../context/DataContext";
 import { useLanguage, LanguageSwitcher } from "../../context/LanguageContext";
 import { formatCurrency, formatNumber, isoDate, todayISO } from "../../lib/format";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import type { ReportPeriodMode } from "../../lib/weeklyReport";
+import { isCashPaymentMethod, isBankPaymentMethod } from "../../lib/bankAccounts";
 import { WeeklyReportView } from "./WeeklyReportView";
+import { BankStatementView } from "./BankStatementView";
 
-type UnifiedReportTab = "overview" | ReportPeriodMode;
+export type UnifiedReportTab = "overview" | ReportPeriodMode | "bank-statement";
 
-const VALID_TABS: UnifiedReportTab[] = ["overview", "weekly", "monthly", "term", "yearly"];
+const VALID_TABS: UnifiedReportTab[] = ["overview", "weekly", "monthly", "term", "yearly", "bank-statement"];
 
-export function FinancialSummaryView() {
+export function FinancialSummaryView({ defaultTab }: { defaultTab?: UnifiedReportTab }) {
   const { t } = useLanguage();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const paramPeriod = searchParams.get("period") as UnifiedReportTab | null;
   const initialTab: UnifiedReportTab =
-    paramPeriod && VALID_TABS.includes(paramPeriod) ? paramPeriod : "overview";
+    paramPeriod && VALID_TABS.includes(paramPeriod)
+      ? paramPeriod
+      : defaultTab && VALID_TABS.includes(defaultTab)
+      ? defaultTab
+      : "overview";
   const [activeReportTab, setActiveReportTab] = useState<UnifiedReportTab>(initialTab);
 
   useEffect(() => {
-    if (paramPeriod && VALID_TABS.includes(paramPeriod) && paramPeriod !== activeReportTab) {
+    if (location.pathname === "/bank-statement") {
+      setActiveReportTab("bank-statement");
+    } else if (paramPeriod && VALID_TABS.includes(paramPeriod)) {
       setActiveReportTab(paramPeriod);
-    } else if (!paramPeriod && activeReportTab !== "overview") {
-      // keep current selection if user navigated back cleanly without param
+    } else {
+      setActiveReportTab(defaultTab && VALID_TABS.includes(defaultTab) ? defaultTab : "overview");
     }
-  }, [paramPeriod]);
+  }, [location.pathname, paramPeriod, defaultTab]);
 
   const handleSwitchReportTab = (nextTab: UnifiedReportTab) => {
     setActiveReportTab(nextTab);
+    if (nextTab === "bank-statement") {
+      navigate("/bank-statement");
+      return;
+    }
     if (nextTab === "overview") {
-      setSearchParams({}, { replace: true });
+      navigate("/reports");
     } else {
-      setSearchParams({ period: nextTab }, { replace: true });
+      navigate(`/reports?period=${nextTab}`);
     }
   };
   const {
@@ -43,6 +57,9 @@ export function FinancialSummaryView() {
     labourPayments,
     expenses,
     cementOtherUses = [],
+    taxSettlements = [],
+    manualVatSales = [],
+    vatPurchases = [],
     machines,
     hcbTypes,
   } = useData();
@@ -112,6 +129,18 @@ export function FinancialSummaryView() {
     () => (cementOtherUses || []).filter((c) => isInRange(c.date)),
     [cementOtherUses, dateRange]
   );
+  const filteredTaxSettlements = useMemo(
+    () => (taxSettlements || []).filter((ts) => isInRange(ts.date)),
+    [taxSettlements, dateRange]
+  );
+  const filteredManualVatSales = useMemo(
+    () => (manualVatSales || []).filter((ms) => isInRange(ms.date)),
+    [manualVatSales, dateRange]
+  );
+  const filteredVatPurchases = useMemo(
+    () => (vatPurchases || []).filter((vp) => isInRange(vp.date)),
+    [vatPurchases, dateRange]
+  );
 
   // Labour Summary Breakdown
   const labourSummaryDetailed = useMemo(() => {
@@ -119,6 +148,7 @@ export function FinancialSummaryView() {
     let totalOperators = 0;
     let totalLoading = 0;
     let totalUnloading = 0;
+    let totalOfficeAdminSalary = 0;
     let totalOthers = 0;
     let grandTotalLabour = 0;
 
@@ -138,6 +168,12 @@ export function FinancialSummaryView() {
             totalLoading += itemTotal;
           } else if (typeLower.includes("unloading")) {
             totalUnloading += itemTotal;
+          } else if (
+            typeLower.includes("office administration") ||
+            typeLower.includes("office admin") ||
+            typeLower.includes("admin salary")
+          ) {
+            totalOfficeAdminSalary += itemTotal;
           } else {
             totalOthers += itemTotal;
           }
@@ -152,6 +188,12 @@ export function FinancialSummaryView() {
           totalLoading += amt;
         } else if (typeLower.includes("unloading")) {
           totalUnloading += amt;
+        } else if (
+          typeLower.includes("office administration") ||
+          typeLower.includes("office admin") ||
+          typeLower.includes("admin salary")
+        ) {
+          totalOfficeAdminSalary += amt;
         } else {
           totalOthers += amt;
         }
@@ -164,6 +206,7 @@ export function FinancialSummaryView() {
       totalOperators,
       totalLoading,
       totalUnloading,
+      totalOfficeAdminSalary,
       totalOthers,
     };
   }, [filteredLabour]);
@@ -406,24 +449,69 @@ export function FinancialSummaryView() {
   }, [filteredExpenses]);
 
   const totalOtherSummary = useMemo(() => {
+    const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
     const labourTotal = labourSummaryDetailed.grandTotalLabour;
     const cementOtherBags = filteredCementOther.reduce((sum, c) => sum + (Number(c.quantity_bags) || 0), 0);
     const estCementBagCost = 1100;
     const cementOtherEstCost = cementOtherBags * estCementBagCost;
 
     const materialPaid = totalPurchasedSummary.totalPaid;
-    const expensesPaid = totalExpenseSummary.totalAmount;
-    const totalOutflows = materialPaid + expensesPaid + labourTotal;
+    const expensesCashPaid = filteredExpenses
+      .filter((e) => !e.linked_vat_purchase_id && e.payment_method !== "Deducted from VAT Return")
+      .reduce((sum, e) => sum + (Number(e.price) || 0), 0);
+    const taxPaidTotal = filteredTaxSettlements.reduce(
+      (sum, ts) => sum + (Number(ts.amount_paid) || 0),
+      0
+    );
+    const taxPerBlock =
+      totalProducedSummary.totalGood > 0 ? taxPaidTotal / totalProducedSummary.totalGood : null;
+
+    const manualVatInflow = round2(
+      filteredManualVatSales.reduce((sum, ms) => {
+        const wht = ms.with_wht ? Number(ms.wht_amount) || 0 : 0;
+        const net = Math.max(0, round2((Number(ms.total_amount) || 0) - wht));
+        return sum + net;
+      }, 0)
+    );
+
+    let vatPurchasesPaidOut = 0;
+    let vatPurchaseReturnsInflow = 0;
+    filteredVatPurchases.forEach((vp) => {
+      if (vp.payment_status === "Unpaid") return;
+      const wht = vp.with_wht ? Number(vp.wht_amount) || 0 : 0;
+      const netPaid = Math.max(0, round2((Number(vp.total_amount) || 0) - wht));
+      if (netPaid <= 0) return;
+      vatPurchasesPaidOut += netPaid;
+
+      if (vp.return_enabled) {
+        const vatDeduction =
+          vp.vat_deduction_amount !== undefined
+            ? Number(vp.vat_deduction_amount) || 0
+            : round2((Number(vp.vat_amount) || 0) * ((Number(vp.vat_deduction_pct) || 0) / 100));
+        const returnedAmt =
+          vp.returned_amount !== undefined
+            ? Number(vp.returned_amount) || 0
+            : Math.max(0, round2(netPaid - vatDeduction));
+        vatPurchaseReturnsInflow += returnedAmt;
+      }
+    });
+    vatPurchasesPaidOut = round2(vatPurchasesPaidOut);
+    vatPurchaseReturnsInflow = round2(vatPurchaseReturnsInflow);
 
     const salesCash = filteredPayments
-      .filter((p) => p.method === "Cash")
+      .filter((p) => isCashPaymentMethod(p.method))
       .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
     const salesTransfer = filteredPayments
-      .filter((p) => p.method === "Transfer")
+      .filter((p) => isBankPaymentMethod(p.method))
       .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-    const totalInflow = salesCash + salesTransfer;
+    const salesInflow = round2(salesCash + salesTransfer);
 
-    const netOperatingBalance = totalInflow - totalOutflows;
+    const totalInflow = round2(salesInflow + manualVatInflow + vatPurchaseReturnsInflow);
+    const totalOutflows = round2(
+      materialPaid + expensesCashPaid + vatPurchasesPaidOut + labourTotal + taxPaidTotal
+    );
+
+    const netOperatingBalance = round2(totalInflow - totalOutflows);
 
     return {
       labourTotal,
@@ -431,21 +519,33 @@ export function FinancialSummaryView() {
       labourOperators: labourSummaryDetailed.totalOperators,
       labourLoading: labourSummaryDetailed.totalLoading,
       labourUnloading: labourSummaryDetailed.totalUnloading,
+      labourOfficeAdminSalary: labourSummaryDetailed.totalOfficeAdminSalary,
       labourOthers: labourSummaryDetailed.totalOthers,
       cementOtherRecords: filteredCementOther.length,
       cementOtherBags,
       cementOtherEstCost,
+      salesInflow,
+      manualVatInflow,
+      vatPurchaseReturnsInflow,
       totalInflow,
       totalOutflows,
       materialPaid,
-      expensesPaid,
+      expensesPaid: expensesCashPaid,
+      vatPurchasesPaidOut,
+      taxPaidTotal,
+      taxCount: filteredTaxSettlements.length,
+      taxPerBlock,
       netOperatingBalance,
     };
   }, [
     labourSummaryDetailed,
     filteredCementOther,
+    filteredExpenses,
+    filteredTaxSettlements,
+    filteredManualVatSales,
+    filteredVatPurchases,
     totalPurchasedSummary.totalPaid,
-    totalExpenseSummary.totalAmount,
+    totalProducedSummary.totalGood,
     filteredPayments,
   ]);
 
@@ -457,48 +557,47 @@ export function FinancialSummaryView() {
           <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-foreground">
             {t("Factory & Financial Reports", "የፋብሪካ እና የፋይናንስ ሪፖርቶች")}
           </h1>
-          <p className="text-xs text-muted-foreground mt-1">
-            {t(
-              "Switch between custom factory totals and Weekly, Monthly, Term (4-Month), or Yearly profit, unit economics & cost-minimization reports.",
-              "በልዩ ቀን አጠቃላይ ሪፖርት እና በሳምንታዊ፣ ወርሃዊ፣ ተርም (4 ወር) ወይም ዓመታዊ የትርፍና የወጪ ሪፖርቶች መካከል ይቀያይሩ።"
-            )}
-          </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <LanguageSwitcher />
         </div>
       </div>
 
-      {/* Unified Report View Switcher Bar (Overview + Weekly / Monthly / Term / Yearly) */}
-      <div className="fiseha-card p-2.5 bg-white border border-slate-300 flex flex-wrap items-center gap-1.5 print:hidden">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-1.5">
-          {t("Report View:", "የሪፖርት ዓይነት:")}
-        </span>
-        {(
-          [
-            { id: "overview", en: "Summary (Custom Dates)", am: "አጠቃላይ ማጠቃለያ (በቀን)" },
-            { id: "weekly", en: "Weekly", am: "ሳምንታዊ" },
-            { id: "monthly", en: "Monthly", am: "ወርሃዊ" },
-            { id: "term", en: "Term (4 Months)", am: "ተርም (4 ወር)" },
-            { id: "yearly", en: "Yearly", am: "ዓመታዊ" },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => handleSwitchReportTab(tab.id)}
-            className={`px-3 py-1.5 rounded text-xs font-bold border transition cursor-pointer whitespace-nowrap ${
-              activeReportTab === tab.id
-                ? "bg-slate-900 text-white border-slate-900"
-                : "bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100"
-            }`}
-          >
-            {t(tab.en, tab.am)}
-          </button>
-        ))}
-      </div>
+      {/* Unified Report View Switcher Bar (Overview + Weekly / Monthly / Term / Yearly / Bank Statement / Tax in Expense) */}
+      {activeReportTab !== "bank-statement" && (
+        <div className="fiseha-card p-2.5 bg-white border border-slate-300 flex flex-wrap items-center gap-1.5 print:hidden">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-1.5">
+            {t("Report View:", "የሪፖርት ዓይነት:")}
+          </span>
+          {(
+            [
+              { id: "overview", en: "Summary (Custom Dates)", am: "አጠቃላይ ማጠቃለያ (በቀን)" },
+              { id: "weekly", en: "Weekly", am: "ሳምንታዊ" },
+              { id: "monthly", en: "Monthly", am: "ወርሃዊ" },
+              { id: "term", en: "Term (4 Months)", am: "ተርም (4 ወር)" },
+              { id: "yearly", en: "Yearly", am: "ዓመታዊ" },
+              { id: "bank-statement", en: "Bank Statement", am: "የባንክ መግለጫ" },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => handleSwitchReportTab(tab.id as UnifiedReportTab)}
+              className={`px-3 py-1.5 rounded text-xs font-bold border transition cursor-pointer whitespace-nowrap ${
+                activeReportTab === tab.id
+                  ? "bg-slate-900 text-white border-slate-900"
+                  : "bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100"
+              }`}
+            >
+              {t(tab.en, tab.am)}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {activeReportTab !== "overview" ? (
+      {activeReportTab === "bank-statement" ? (
+        <BankStatementView />
+      ) : activeReportTab !== "overview" ? (
         <WeeklyReportView
           initialMode={activeReportTab}
           embedded
@@ -836,10 +935,10 @@ export function FinancialSummaryView() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3.5 rounded bg-rose-50 border border-rose-200">
               <span className="text-[10px] uppercase font-bold text-rose-800">{t("Total Factory Expenses", "አጠቃላይ የፋብሪካ ወጪዎች")}</span>
-              <p className="text-2xl font-mono font-black text-rose-700 mt-1">
+              <p className="text-2xl font-mono font-black text-rose-700 mt-1 tabular-nums">
                 {formatCurrency(totalExpenseSummary.totalAmount)}
               </p>
               <span className="text-[10px] text-rose-700">{t("Combined operational costs", "የተጠቃለሉ የስራ ወጪዎች")}</span>
@@ -847,7 +946,7 @@ export function FinancialSummaryView() {
 
             <div className="p-3.5 rounded bg-slate-50 border border-slate-200">
               <span className="text-[10px] uppercase font-bold text-muted-foreground">{t("Expense Entries", "የወጪ መዝገቦች")}</span>
-              <p className="text-2xl font-mono font-black text-foreground mt-1">
+              <p className="text-2xl font-mono font-black text-foreground mt-1 tabular-nums">
                 {totalExpenseSummary.count}
               </p>
               <span className="text-[10px] text-muted-foreground">{t("Categorized transactions", "የተመደቡ ግብይቶች")}</span>
@@ -855,10 +954,23 @@ export function FinancialSummaryView() {
 
             <div className="p-3.5 rounded bg-slate-50 border border-slate-200">
               <span className="text-[10px] uppercase font-bold text-muted-foreground">{t("Average Expense / Entry", "አማካኝ ወጪ / መዝገብ")}</span>
-              <p className="text-2xl font-mono font-black text-foreground mt-1">
+              <p className="text-2xl font-mono font-black text-foreground mt-1 tabular-nums">
                 {formatCurrency(totalExpenseSummary.avg)}
               </p>
               <span className="text-[10px] text-muted-foreground">{t("Mean cost per voucher", "በእያንዳንዱ ወጪ ሰነድ አማካኝ")}</span>
+            </div>
+
+            <div className="p-3.5 rounded bg-amber-50 border border-amber-200">
+              <span className="text-[10px] uppercase font-bold text-amber-900">{t("Government Tax Paid", "የተከፈለ የመንግስት ታክስ")}</span>
+              <p className="text-2xl font-mono font-black text-amber-900 mt-1 tabular-nums">
+                {formatCurrency(totalOtherSummary.taxPaidTotal)}
+              </p>
+              <span className="text-[10px] text-amber-800 font-mono tabular-nums">
+                {t("Tax / Block", "ታክስ / ብሎክ")}:{" "}
+                {totalOtherSummary.taxPerBlock !== null
+                  ? formatCurrency(totalOtherSummary.taxPerBlock)
+                  : "—"}
+              </span>
             </div>
           </div>
 
@@ -959,6 +1071,12 @@ export function FinancialSummaryView() {
                   </span>
                 </div>
                 <div className="flex justify-between text-muted-foreground">
+                  <span>{t("Office Administration Salary", "የቢሮ አስተዳደር ደመወዝ")}:</span>
+                  <span className="font-mono font-bold text-foreground">
+                    {formatCurrency(totalOtherSummary.labourOfficeAdminSalary)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-muted-foreground">
                   <span>{t("Other Factory Labour", "ሌሎች የፋብሪካ ሰራተኞች")}:</span>
                   <span className="font-mono font-bold text-foreground">
                     {formatCurrency(totalOtherSummary.labourOthers)}
@@ -1010,11 +1128,27 @@ export function FinancialSummaryView() {
               </div>
               <div className="space-y-1.5 text-xs">
                 <div className="flex justify-between text-muted-foreground">
-                  <span>{t("Total Inflow (Sales Received)", "አጠቃላይ ገቢ (የተሰበሰበ ሽያጭ)")}:</span>
+                  <span>{t("Sales Receipts Collected", "የሽያጭ ገቢ (የተሰበሰበ)")}:</span>
                   <span className="font-mono font-bold text-emerald-700">
-                    +{formatCurrency(totalOtherSummary.totalInflow)}
+                    +{formatCurrency(totalOtherSummary.salesInflow)}
                   </span>
                 </div>
+                {totalOtherSummary.manualVatInflow > 0 && (
+                  <div className="flex justify-between text-muted-foreground">
+                    <span>{t("Manual VAT Sales", "ማኑዋል የቫት ሽያጭ")}:</span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      +{formatCurrency(totalOtherSummary.manualVatInflow)}
+                    </span>
+                  </div>
+                )}
+                {totalOtherSummary.vatPurchaseReturnsInflow > 0 && (
+                  <div className="flex justify-between text-muted-foreground">
+                    <span>{t("VAT Purchase Returns", "የቫት ግዢ ተመላሽ")}:</span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      +{formatCurrency(totalOtherSummary.vatPurchaseReturnsInflow)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between text-muted-foreground">
                   <span>{t("Materials Settled", "የተከፈሉ ጥሬ ዕቃዎች")}:</span>
                   <span className="font-mono font-bold text-rose-600">
@@ -1027,10 +1161,24 @@ export function FinancialSummaryView() {
                     -{formatCurrency(totalOtherSummary.expensesPaid)}
                   </span>
                 </div>
+                {totalOtherSummary.vatPurchasesPaidOut > 0 && (
+                  <div className="flex justify-between text-muted-foreground">
+                    <span>{t("VAT Purchases Paid", "የተከፈለ የቫት ግዢ")}:</span>
+                    <span className="font-mono font-bold text-rose-600">
+                      -{formatCurrency(totalOtherSummary.vatPurchasesPaidOut)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between text-muted-foreground">
                   <span>{t("Labour Payroll", "የጉልበት ደመወዝ")}:</span>
                   <span className="font-mono font-bold text-rose-600">
                     -{formatCurrency(totalOtherSummary.labourTotal)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-muted-foreground">
+                  <span>{t("Government Tax Paid", "የተከፈለ የመንግስት ታክስ")}:</span>
+                  <span className="font-mono font-bold text-rose-600 tabular-nums">
+                    -{formatCurrency(totalOtherSummary.taxPaidTotal)}
                   </span>
                 </div>
                 <div className="flex justify-between pt-1 border-t border-slate-200 font-bold">

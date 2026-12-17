@@ -33,6 +33,12 @@ namespace FISEHA.Desktop.Database
             "hcb_stock_transactions",
             "labour_rates",
             "labour_payments",
+            "vat_purchases",
+            "payroll_taxes",
+            "tax_settlements",
+            "manual_vat_sales",
+            "internal_transfers",
+            "pumice_transactions",
             "audit_logs"
         };
 
@@ -66,6 +72,18 @@ namespace FISEHA.Desktop.Database
             { "labour_rates", "labour_rates" },
             { "labourPayments", "labour_payments" },
             { "labour_payments", "labour_payments" },
+            { "vatPurchases", "vat_purchases" },
+            { "vat_purchases", "vat_purchases" },
+            { "payrollTaxes", "payroll_taxes" },
+            { "payroll_taxes", "payroll_taxes" },
+            { "taxSettlements", "tax_settlements" },
+            { "tax_settlements", "tax_settlements" },
+            { "manualVatSales", "manual_vat_sales" },
+            { "manual_vat_sales", "manual_vat_sales" },
+            { "internalTransfers", "internal_transfers" },
+            { "internal_transfers", "internal_transfers" },
+            { "pumiceTransactions", "pumice_transactions" },
+            { "pumice_transactions", "pumice_transactions" },
             { "auditLogs", "audit_logs" },
             { "audit_logs", "audit_logs" }
         };
@@ -423,7 +441,100 @@ namespace FISEHA.Desktop.Database
                     created_at TEXT
                 );
 
-                -- 21. Audit Trail Logs
+                -- 21. VAT Purchases Ledger
+                CREATE TABLE IF NOT EXISTS vat_purchases (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    supplier_name TEXT NOT NULL,
+                    supplier_tin TEXT,
+                    invoice_no TEXT NOT NULL,
+                    material_or_service TEXT NOT NULL,
+                    before_vat_amount REAL NOT NULL,
+                    vat_amount REAL NOT NULL,
+                    with_wht INTEGER,
+                    wht_amount REAL,
+                    total_amount REAL NOT NULL,
+                    payment_method TEXT,
+                    payment_status TEXT,
+                    return_enabled INTEGER,
+                    return_account TEXT,
+                    vat_deduction_pct REAL,
+                    vat_deduction_amount REAL,
+                    returned_amount REAL,
+                    linked_expense_id TEXT,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 22. Payroll Taxes Ledger
+                CREATE TABLE IF NOT EXISTS payroll_taxes (
+                    id TEXT PRIMARY KEY,
+                    period TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    department_or_group TEXT NOT NULL,
+                    gross_salary REAL,
+                    total_payable REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 23. Government Tax Settlements
+                CREATE TABLE IF NOT EXISTS tax_settlements (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    tax_type TEXT NOT NULL,
+                    tax_period TEXT NOT NULL,
+                    amount_paid REAL NOT NULL,
+                    payment_method TEXT NOT NULL,
+                    reference_no TEXT,
+                    tax_office TEXT,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 24. Manual VAT Sales Ledger
+                CREATE TABLE IF NOT EXISTS manual_vat_sales (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    invoice_no TEXT NOT NULL,
+                    customer_name TEXT NOT NULL,
+                    customer_tin TEXT,
+                    before_vat_amount REAL NOT NULL,
+                    with_vat INTEGER,
+                    vat_amount REAL NOT NULL,
+                    with_wht INTEGER,
+                    wht_amount REAL NOT NULL,
+                    total_amount REAL NOT NULL,
+                    deposit_account TEXT,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 25. Internal Cash & Bank Transfers
+                CREATE TABLE IF NOT EXISTS internal_transfers (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    from_account TEXT NOT NULL,
+                    to_account TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    reference_no TEXT,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 26. Pumice Stock Ledger Transactions
+                CREATE TABLE IF NOT EXISTS pumice_transactions (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    quantity_trucks REAL NOT NULL,
+                    ref_id TEXT,
+                    notes TEXT,
+                    created_at TEXT
+                );
+
+                -- 27. Audit Trail Logs
                 CREATE TABLE IF NOT EXISTS audit_logs (
                     id TEXT PRIMARY KEY,
                     timestamp TEXT NOT NULL,
@@ -445,6 +556,10 @@ namespace FISEHA.Desktop.Database
                 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date);
                 CREATE INDEX IF NOT EXISTS idx_cement_tx_date ON cement_transactions(date);
                 CREATE INDEX IF NOT EXISTS idx_hcb_tx_date ON hcb_stock_transactions(date);
+                CREATE INDEX IF NOT EXISTS idx_vat_purchases_date ON vat_purchases(date);
+                CREATE INDEX IF NOT EXISTS idx_manual_vat_sales_date ON manual_vat_sales(date);
+                CREATE INDEX IF NOT EXISTS idx_internal_transfers_date ON internal_transfers(date);
+                CREATE INDEX IF NOT EXISTS idx_pumice_tx_date ON pumice_transactions(date);
             ";
 
             using var cmd = new SqliteCommand(createTablesSql, connection);
@@ -455,7 +570,10 @@ namespace FISEHA.Desktop.Database
             EnsureColumnExists(connection, "customers", "tin", "TEXT");
             EnsureColumnExists(connection, "customers", "truck_plate", "TEXT");
             EnsureColumnExists(connection, "customers", "driver_name", "TEXT");
+            EnsureColumnExists(connection, "customers", "invoice_prefix", "TEXT");
+            EnsureColumnExists(connection, "hcb_types", "panels_per_cement_bag", "REAL");
             EnsureColumnExists(connection, "sales", "customer_tin", "TEXT");
+            EnsureColumnExists(connection, "sales", "fs_no", "TEXT");
             EnsureColumnExists(connection, "sales", "items_json", "TEXT");
             EnsureColumnExists(connection, "sales", "loaded_by", "TEXT");
             EnsureColumnExists(connection, "sales", "driver_name", "TEXT");
@@ -464,8 +582,16 @@ namespace FISEHA.Desktop.Database
             EnsureColumnExists(connection, "customer_orders", "customer_tin", "TEXT");
             EnsureColumnExists(connection, "customer_orders", "items_json", "TEXT");
             EnsureColumnExists(connection, "order_dispatches", "hcb_type_id", "TEXT");
+            EnsureColumnExists(connection, "order_dispatches", "fs_no", "TEXT");
             EnsureColumnExists(connection, "order_dispatches", "items_json", "TEXT");
             EnsureColumnExists(connection, "material_purchases", "cement_type", "TEXT");
+            EnsureColumnExists(connection, "material_purchases", "payment_status", "TEXT");
+            EnsureColumnExists(connection, "material_purchases", "paid_amount", "REAL");
+            EnsureColumnExists(connection, "material_purchases", "payment_method", "TEXT");
+            EnsureColumnExists(connection, "pumice_purchases", "payment_status", "TEXT");
+            EnsureColumnExists(connection, "pumice_purchases", "paid_amount", "REAL");
+            EnsureColumnExists(connection, "pumice_purchases", "payment_method", "TEXT");
+            EnsureColumnExists(connection, "expenses", "linked_vat_purchase_id", "TEXT");
             EnsureColumnExists(connection, "labour_payments", "items_json", "TEXT");
         }
 
@@ -632,6 +758,20 @@ namespace FISEHA.Desktop.Database
                 HydrateItemsJson(lp);
             }
 
+            var vatPurchases = ReadTableRows(connection, "vat_purchases");
+            foreach (var vp in vatPurchases)
+            {
+                ConvertBoolInt(vp, "with_wht");
+                ConvertBoolInt(vp, "return_enabled");
+            }
+
+            var manualVatSales = ReadTableRows(connection, "manual_vat_sales");
+            foreach (var ms in manualVatSales)
+            {
+                ConvertBoolInt(ms, "with_vat");
+                ConvertBoolInt(ms, "with_wht");
+            }
+
             result["machines"] = ReadTableRows(connection, "machines");
             result["hcbTypes"] = ReadTableRows(connection, "hcb_types");
             result["customers"] = ReadTableRows(connection, "customers");
@@ -649,6 +789,12 @@ namespace FISEHA.Desktop.Database
             result["hcbTransactions"] = ReadTableRows(connection, "hcb_stock_transactions");
             result["labourRates"] = ReadTableRows(connection, "labour_rates");
             result["labourPayments"] = labourPayments;
+            result["vatPurchases"] = vatPurchases;
+            result["payrollTaxes"] = ReadTableRows(connection, "payroll_taxes");
+            result["taxSettlements"] = ReadTableRows(connection, "tax_settlements");
+            result["manualVatSales"] = manualVatSales;
+            result["internalTransfers"] = ReadTableRows(connection, "internal_transfers");
+            result["pumiceTransactions"] = ReadTableRows(connection, "pumice_transactions");
             result["auditLogs"] = ReadTableRows(connection, "audit_logs");
 
             return JsonSerializer.Serialize(result);
@@ -710,6 +856,27 @@ namespace FISEHA.Desktop.Database
                     cmd.ExecuteNonQuery();
                 }
 
+                // 2b. Save centralized document collections in kv_store if present
+                var kvMirrorPairs = new (string prop, string kvKey)[]
+                {
+                    ("proformaInvoices", "fiseha_proforma_invoices_v1"),
+                    ("officialLetters", "fiseha_official_letters_v1"),
+                    ("supplyAgreements", "fiseha_supply_agreements_v1"),
+                };
+                foreach (var (prop, kvKey) in kvMirrorPairs)
+                {
+                    if (data.TryGetValue(prop, out var arrElem) && arrElem.ValueKind == JsonValueKind.Array)
+                    {
+                        using var cmd = new SqliteCommand(
+                            "INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (@k, @v, @u)",
+                            connection, transaction);
+                        cmd.Parameters.AddWithValue("@k", kvKey);
+                        cmd.Parameters.AddWithValue("@v", arrElem.GetRawText());
+                        cmd.Parameters.AddWithValue("@u", DateTime.UtcNow.ToString("o"));
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+
                 // 3. Map & persist all array collections
                 var collectionToTable = new Dictionary<string, string>
                 {
@@ -730,6 +897,12 @@ namespace FISEHA.Desktop.Database
                     { "hcbTransactions", "hcb_stock_transactions" },
                     { "labourRates", "labour_rates" },
                     { "labourPayments", "labour_payments" },
+                    { "vatPurchases", "vat_purchases" },
+                    { "payrollTaxes", "payroll_taxes" },
+                    { "taxSettlements", "tax_settlements" },
+                    { "manualVatSales", "manual_vat_sales" },
+                    { "internalTransfers", "internal_transfers" },
+                    { "pumiceTransactions", "pumice_transactions" },
                     { "auditLogs", "audit_logs" }
                 };
 
@@ -985,6 +1158,35 @@ namespace FISEHA.Desktop.Database
             return destinationPath;
         }
 
+        public string? CreateAutoBackup(int maxToKeep = 10)
+        {
+            try
+            {
+                if (!File.Exists(_dbPath)) return null;
+
+                string fisehaDir = Path.GetDirectoryName(_dbPath)!;
+                string backupsDir = Path.Combine(fisehaDir, "backups");
+                Directory.CreateDirectory(backupsDir);
+
+                string destPath = Path.Combine(backupsDir, $"fiseha_auto_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+                Backup(destPath);
+
+                // Retain only the latest N automatic backups
+                var files = new DirectoryInfo(backupsDir).GetFiles("fiseha_auto_*.db");
+                Array.Sort(files, (a, b) => b.CreationTimeUtc.CompareTo(a.CreationTimeUtc));
+                for (int i = maxToKeep; i < files.Length; i++)
+                {
+                    try { files[i].Delete(); } catch { }
+                }
+
+                return destPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public void Restore(string sourcePath)
         {
             if (!File.Exists(sourcePath))
@@ -993,7 +1195,7 @@ namespace FISEHA.Desktop.Database
             }
 
             // Verify backup file integrity before replacing active DB
-            using (var testConn = new SqliteConnection($"Data Source={sourcePath}"))
+            using (var testConn = new SqliteConnection($"Data Source={sourcePath};Mode=ReadOnly"))
             {
                 testConn.Open();
                 using var verifyCmd = new SqliteCommand("PRAGMA integrity_check;", testConn);
@@ -1004,15 +1206,30 @@ namespace FISEHA.Desktop.Database
                 }
             }
 
-            // Safe rollback backup before replacing active database
+            SqliteConnection.ClearAllPools();
+
+            // Safe rollback backup (with WAL checkpointed) before replacing active database
             string safetyPath = _dbPath + $".backup_{DateTime.Now:yyyyMMdd_HHmmss}.bak";
             if (File.Exists(_dbPath))
             {
-                File.Copy(_dbPath, safetyPath, true);
+                Backup(safetyPath);
             }
 
             SqliteConnection.ClearAllPools();
+
+            // Remove any leftover SQLite WAL/SHM/journal sidecar files from the previous DB
+            // so stale WAL frames are never replayed onto the restored database file.
+            foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
+            {
+                string sidecarPath = _dbPath + suffix;
+                if (File.Exists(sidecarPath))
+                {
+                    File.Delete(sidecarPath);
+                }
+            }
+
             File.Copy(sourcePath, _dbPath, true);
+            InitializeDatabase();
         }
 
         private void MigrateLegacyDataIfAvailable()

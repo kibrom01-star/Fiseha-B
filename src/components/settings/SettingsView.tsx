@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { useData } from "../../context/DataContext";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
+import { OwnerPinDialog } from "../common/OwnerPinDialog";
 import { notify } from "../../lib/notify";
 import { desktopBridge } from "../../lib/desktopBridge";
 import { normalizeLegacyHcbDescription, COMPANY_DEFAULTS } from "../../lib/constants";
@@ -11,12 +13,27 @@ import {
   useShortcutsConfig,
 } from "../../lib/shortcuts";
 import { APP_VERSION_LABEL } from "../../lib/version";
-import { todayISO, formatDateWithDay } from "../../lib/format";
+import { todayISO, formatDateWithDay, formatCurrency } from "../../lib/format";
+import {
+  formatBankAccountLabel,
+  formatPrimaryCompanyBankString,
+  getConfiguredBankAccounts,
+  sanitizeBankAccounts,
+} from "../../lib/bankAccounts";
+import type { BankAccount } from "../../types";
 import {
   FISEHA_BACKUP_STATUS_CHANGED_EVENT,
   getBackupReminderStatus,
   recordBackupCompleted,
 } from "../../lib/backupExtras";
+import {
+  deleteAutoSnapshot,
+  FISEHA_SNAPSHOTS_CHANGED_EVENT,
+  getAutoSnapshotPayload,
+  listAutoSnapshots,
+  saveAutoSnapshot,
+  type AutoSnapshotMeta,
+} from "../../lib/autoSnapshots";
 
 export function SettingsView() {
   const {
@@ -24,6 +41,8 @@ export function SettingsView() {
     updateCompany,
     backupData,
     restoreData,
+    resetDashboardNumbers,
+    clearAllData,
     hcbTypes,
     addHcbType,
     updateHcbType,
@@ -75,6 +94,9 @@ export function SettingsView() {
     phone: company.phone,
     email: company.email,
     address: company.address,
+    subcity: company.subcity ?? company.city ?? "",
+    woreda: company.woreda ?? "",
+    house_no: company.house_no ?? "",
     city: company.city,
     country: company.country || "Ethiopia",
     currency: company.currency,
@@ -84,7 +106,42 @@ export function SettingsView() {
   const [thresholds, setThresholds] = useState({
     cement_low_threshold: company.cement_low_threshold,
     cement_critical_threshold: company.cement_critical_threshold,
+    pumice_low_threshold: company.pumice_low_threshold ?? 0,
   });
+
+  const [cashOpeningInput, setCashOpeningInput] = useState<string>(() =>
+    String(company.cash_opening_balance ?? 0)
+  );
+  const [newOwnerPinInput, setNewOwnerPinInput] = useState("");
+  const [confirmOwnerPinInput, setConfirmOwnerPinInput] = useState("");
+  const [snapshots, setSnapshots] = useState<AutoSnapshotMeta[]>(() => listAutoSnapshots());
+
+  useEffect(() => {
+    const refreshSnaps = () => setSnapshots(listAutoSnapshots());
+    refreshSnaps();
+    window.addEventListener(FISEHA_SNAPSHOTS_CHANGED_EVENT, refreshSnaps);
+    return () => window.removeEventListener(FISEHA_SNAPSHOTS_CHANGED_EVENT, refreshSnaps);
+  }, []);
+
+  const [pinGuard, setPinGuard] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    confirmPhrase: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const requestGuardedAction = (config: {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    confirmPhrase: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  }) => {
+    setPinGuard(config);
+  };
 
   const [isEditingCompany, setIsEditingCompany] = useState(false);
 
@@ -98,6 +155,9 @@ export function SettingsView() {
         phone: company.phone,
         email: company.email,
         address: company.address,
+        subcity: company.subcity ?? company.city ?? "",
+        woreda: company.woreda ?? "",
+        house_no: company.house_no ?? "",
         city: company.city,
         country: company.country || "Ethiopia",
         currency: company.currency,
@@ -107,7 +167,9 @@ export function SettingsView() {
     setThresholds({
       cement_low_threshold: company.cement_low_threshold,
       cement_critical_threshold: company.cement_critical_threshold,
+      pumice_low_threshold: company.pumice_low_threshold ?? 0,
     });
+    setCashOpeningInput(String(company.cash_opening_balance ?? 0));
   }, [company, isEditingCompany]);
 
 
@@ -173,10 +235,105 @@ export function SettingsView() {
   };
 
 
+  // Bank Accounts Management State
+  const configuredBanks = useMemo(() => getConfiguredBankAccounts(company), [company]);
+  const [bankModalOpen, setBankModalOpen] = useState(false);
+  const [editingBank, setEditingBank] = useState<BankAccount | null>(null);
+  const [bankNameInput, setBankNameInput] = useState("");
+  const [bankAccountNumberInput, setBankAccountNumberInput] = useState("");
+  const [bankHolderInput, setBankHolderInput] = useState("");
+  const [bankOpeningBalanceInput, setBankOpeningBalanceInput] = useState("0");
+  const [bankNotesInput, setBankNotesInput] = useState("");
+
+  const openAddBankModal = () => {
+    setEditingBank(null);
+    setBankNameInput("");
+    setBankAccountNumberInput("");
+    setBankHolderInput(company.company_name || "Fiseha Birhane");
+    setBankOpeningBalanceInput("0");
+    setBankNotesInput("");
+    setBankModalOpen(true);
+  };
+
+  const openEditBankModal = (bank: BankAccount) => {
+    setEditingBank(bank);
+    setBankNameInput(bank.bank_name);
+    setBankAccountNumberInput(bank.account_number);
+    setBankHolderInput(bank.account_holder || "");
+    setBankOpeningBalanceInput(String(bank.opening_balance ?? 0));
+    setBankNotesInput(bank.notes || "");
+    setBankModalOpen(true);
+  };
+
+  const handleSaveBankAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = bankNameInput.trim();
+    const cleanNum = bankAccountNumberInput.trim();
+    if (!cleanName || !cleanNum) {
+      notify.error("Bank name and account number are required.");
+      return;
+    }
+
+    const baseList = sanitizeBankAccounts(configuredBanks);
+    const nextItem: BankAccount = {
+      id: editingBank?.id || `bank-${Date.now().toString(36)}`,
+      bank_name: cleanName,
+      account_number: cleanNum,
+      account_holder: bankHolderInput.trim() || undefined,
+      opening_balance: Number(bankOpeningBalanceInput) || 0,
+      notes: bankNotesInput.trim() || undefined,
+    };
+
+    const nextAccounts = editingBank
+      ? baseList.map((b) => (b.id === editingBank.id ? nextItem : b))
+      : [...baseList, nextItem];
+
+    const commitSave = () => {
+      updateCompany({
+        bank_accounts: nextAccounts,
+        bank_account: formatPrimaryCompanyBankString(nextAccounts),
+      });
+      setBankModalOpen(false);
+      setEditingBank(null);
+      notify.success(
+        editingBank
+          ? `Updated bank account (${formatBankAccountLabel(nextItem)})`
+          : `Added bank account (${formatBankAccountLabel(nextItem)})`
+      );
+    };
+
+    const openingChanged =
+      editingBank && Number(nextItem.opening_balance || 0) !== Number(editingBank.opening_balance || 0);
+    if (openingChanged && company.owner_security_pin) {
+      requestGuardedAction({
+        title: "Verify Opening Balance Change",
+        description: `Changing the opening balance of ${nextItem.bank_name} affects all running Bank Statement balances.`,
+        confirmLabel: "Apply Opening Balance",
+        confirmPhrase: "CONFIRM",
+        onConfirm: commitSave,
+      });
+      return;
+    }
+
+    commitSave();
+  };
+
+  const handleDeleteBankAccount = (bank: BankAccount) => {
+    const nextAccounts = configuredBanks.filter((b) => b.id !== bank.id);
+    updateCompany({
+      bank_accounts: nextAccounts,
+      bank_account: formatPrimaryCompanyBankString(nextAccounts),
+    });
+    setBankModalOpen(false);
+    setEditingBank(null);
+    notify.success(`Removed bank account (${formatBankAccountLabel(bank)})`);
+  };
+
   const handleSaveCompany = (e: React.FormEvent) => {
     e.preventDefault();
     updateCompany({
       ...formData,
+      city: formData.subcity.trim() || formData.city,
     });
     setIsEditingCompany(false);
     notify.success("Company profile updated successfully");
@@ -187,8 +344,74 @@ export function SettingsView() {
     updateCompany({
       cement_low_threshold: Number(thresholds.cement_low_threshold),
       cement_critical_threshold: Number(thresholds.cement_critical_threshold),
+      pumice_low_threshold: Math.max(0, Number(thresholds.pumice_low_threshold) || 0),
     });
-    notify.success("Cement thresholds updated successfully");
+    notify.success("Stock thresholds updated successfully");
+  };
+
+  const handleSaveCashOpeningBalance = (e: React.FormEvent) => {
+    e.preventDefault();
+    const nextVal = Math.round((Number(cashOpeningInput) || 0) * 100) / 100;
+    const applyChange = () => {
+      updateCompany({ cash_opening_balance: nextVal });
+      notify.success(`Cash opening balance set to ${formatCurrency(nextVal, company.currency)}.`);
+    };
+    if (nextVal !== Number(company.cash_opening_balance || 0) && company.owner_security_pin) {
+      requestGuardedAction({
+        title: "Verify Cash Opening Balance Edit",
+        description: "Updating the Cash Drawer Opening Balance adjusts the running Cash Book ledger.",
+        confirmLabel: "Save Cash Opening Balance",
+        confirmPhrase: "CONFIRM",
+        onConfirm: applyChange,
+      });
+      return;
+    }
+    applyChange();
+  };
+
+  const handleSetOwnerPin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const p1 = newOwnerPinInput.trim();
+    const p2 = confirmOwnerPinInput.trim();
+    if (p1.length < 4) {
+      notify.error("Owner Security PIN must be at least 4 characters.");
+      return;
+    }
+    if (p1 !== p2) {
+      notify.error("PIN and confirmation do not match.");
+      return;
+    }
+    const applyPin = () => {
+      updateCompany({ owner_security_pin: p1 });
+      setNewOwnerPinInput("");
+      setConfirmOwnerPinInput("");
+      notify.success("Owner Security PIN saved. Sensitive restores and danger actions are now PIN-protected.");
+    };
+    if (company.owner_security_pin) {
+      requestGuardedAction({
+        title: "Verify Current Owner PIN",
+        description: "Enter your existing Owner Security PIN to set a new PIN.",
+        confirmLabel: "Update PIN",
+        confirmPhrase: "CONFIRM",
+        onConfirm: applyPin,
+      });
+      return;
+    }
+    applyPin();
+  };
+
+  const handleRemoveOwnerPin = () => {
+    requestGuardedAction({
+      title: "Remove Owner Security PIN",
+      description: "Verify your current PIN to disable PIN protection on restores and resets.",
+      confirmLabel: "Remove PIN",
+      confirmPhrase: "REMOVE",
+      danger: true,
+      onConfirm: () => {
+        updateCompany({ owner_security_pin: undefined });
+        notify.success("Owner Security PIN removed.");
+      },
+    });
   };
 
   const handleExport = () => {
@@ -206,18 +429,27 @@ export function SettingsView() {
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (ev) => {
       const content = ev.target?.result as string;
-      if (content) {
-        const ok = restoreData(content);
-        if (ok) {
-          notify.success("Database restored successfully from backup file");
-        } else {
-          notify.error("Invalid backup file format");
-        }
-      }
+      if (!content) return;
+      requestGuardedAction({
+        title: "Restore JSON Backup File",
+        description: `Restoring "${file.name}" will replace current factory data. An automatic recovery checkpoint will be saved before restoring.`,
+        confirmLabel: "Restore Backup",
+        confirmPhrase: "RESTORE",
+        danger: true,
+        onConfirm: () => {
+          const ok = restoreData(content);
+          if (ok) {
+            notify.success("Database restored successfully from backup file");
+          } else {
+            notify.error("Invalid backup file format");
+          }
+        },
+      });
     };
     reader.readAsText(file);
   };
@@ -249,13 +481,23 @@ export function SettingsView() {
       }
       return;
     }
-    const res = await desktopBridge.restoreDatabase(fileChoice.path);
-    if (res.success) {
-      notify.success("SQLite database restored cleanly. Reloading factory state...");
-      setTimeout(() => window.location.reload(), 600);
-    } else {
-      notify.error(res.error || "Failed to restore SQLite database");
-    }
+    const chosenPath = fileChoice.path;
+    requestGuardedAction({
+      title: "Restore SQLite Database (.db)",
+      description: `Replacing the active SQLite database with "${chosenPath}". Confirm to proceed.`,
+      confirmLabel: "Restore SQLite DB",
+      confirmPhrase: "RESTORE",
+      danger: true,
+      onConfirm: async () => {
+        const res = await desktopBridge.restoreDatabase(chosenPath);
+        if (res.success) {
+          notify.success("SQLite database restored cleanly. Reloading factory state...");
+          setTimeout(() => window.location.reload(), 600);
+        } else {
+          notify.error(res.error || "Failed to restore SQLite database");
+        }
+      },
+    });
   };
 
   const handleOpenDataFolder = async () => {
@@ -320,6 +562,9 @@ export function SettingsView() {
                 phone: company.phone,
                 email: company.email,
                 address: company.address,
+                subcity: company.subcity ?? company.city ?? "",
+                woreda: company.woreda ?? "",
+                house_no: company.house_no ?? "",
                 city: company.city,
                 country: company.country || "Ethiopia",
                 currency: company.currency,
@@ -371,33 +616,122 @@ export function SettingsView() {
         {/* Facility Location & Machinery Summary */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div className="p-3.5 rounded border border-slate-300 bg-slate-50 text-xs space-y-1">
-            <span className="font-bold text-foreground block">Plant Location &amp; Yard Facility</span>
-            <p className="text-muted-foreground">{company.address || "Not Set"}</p>
-            <p className="font-medium text-foreground">{company.city || "Addis Ababa"}, {company.country || "Ethiopia"}</p>
+            <span className="font-bold text-foreground block">Company Address Details</span>
+            <p className="text-muted-foreground">
+              <span className="font-semibold text-foreground">Address:</span> {company.address || "Not Set"} ·{" "}
+              <span className="font-semibold text-foreground">Subcity:</span> {company.subcity || company.city || "Not Set"}
+            </p>
+            <p className="text-muted-foreground">
+              <span className="font-semibold text-foreground">Woreda:</span> {company.woreda || "Not Set"} ·{" "}
+              <span className="font-semibold text-foreground">H.No:</span> {company.house_no || "Not Set"} ·{" "}
+              <span className="font-medium text-foreground">{company.country || "Ethiopia"}</span>
+            </p>
           </div>
 
           <div className="p-3.5 rounded border border-slate-300 bg-slate-50 text-xs space-y-1">
             <span className="font-bold text-foreground block">Manufacturing &amp; Banking</span>
             <p className="text-muted-foreground">(M1) &amp; (M2) • Standard HCB 10, 15, 20 &amp; 24</p>
             <p className="font-medium text-foreground">
-              Bank Account: <span className="font-mono font-bold">{company.bank_account || "Not Set"}</span>
+              Banks Listed:{" "}
+              <span className="font-mono font-bold">
+                {configuredBanks.length > 0
+                  ? `${configuredBanks.length} (${formatBankAccountLabel(configuredBanks[0])}${configuredBanks.length > 1 ? ` +${configuredBanks.length - 1} more` : ""})`
+                  : company.bank_account || "Not Set"}
+              </span>
             </p>
           </div>
         </div>
       </div>
 
-      {/* Cement Inventory & Threshold Alerts Settings */}
+      {/* Company Bank Accounts (Used in Payment Methods & Bank Statement) */}
+      <div className="fiseha-card p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-300 pb-3">
+          <div>
+            <h3 className="text-base font-bold text-foreground">Company Bank Accounts</h3>
+            <p className="text-xs text-muted-foreground">
+              Banks listed here appear directly in payment method dropdowns across Sales, Orders, Expenses, Purchases &amp; Payroll and feed the Bank Statement report.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to="/reports?period=bank-statement"
+              className="inline-flex items-center px-3 py-1.5 rounded border border-slate-300 bg-white text-xs font-bold text-slate-800 hover:bg-slate-100"
+            >
+              View Bank Statement
+            </Link>
+            <Button
+              type="button"
+              size="sm"
+              onClick={openAddBankModal}
+              className="text-xs font-bold cursor-pointer"
+            >
+              + Add Bank Account
+            </Button>
+          </div>
+        </div>
+
+        {configuredBanks.length === 0 ? (
+          <div className="p-4 rounded border border-dashed border-slate-300 bg-slate-50 text-center space-y-2">
+            <p className="text-xs font-semibold text-slate-700">
+              No bank accounts added yet. Add your factory bank accounts (e.g. CBE, Awash, Abyssinia) to select them instead of generic Transfer.
+            </p>
+            <Button type="button" size="sm" onClick={openAddBankModal} className="text-xs font-bold cursor-pointer">
+              Add First Bank Account
+            </Button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {configuredBanks.map((bank, idx) => (
+              <div key={bank.id} className="fiseha-card p-3.5 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-sm font-black text-foreground truncate">{bank.bank_name}</span>
+                      {idx === 0 && (
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+                          Primary
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs font-mono font-bold text-slate-700 mt-0.5">
+                      {bank.account_number || "No Account #"}
+                    </p>
+                    {bank.account_holder && (
+                      <p className="text-[11px] text-muted-foreground truncate">{bank.account_holder}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openEditBankModal(bank)}
+                    className="px-2 py-0.5 rounded border border-slate-300 bg-slate-50 text-[10px] font-bold text-slate-700 hover:bg-slate-200 cursor-pointer shrink-0"
+                  >
+                    Edit
+                  </button>
+                </div>
+                <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-[11px]">
+                  <span className="text-muted-foreground font-semibold">Opening Balance</span>
+                  <span className="font-mono font-bold text-foreground tabular-nums">
+                    {formatCurrency(bank.opening_balance || 0, company.currency)}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Cement, Pumice & Cash Opening Settings */}
       <div className="fiseha-card p-5 space-y-4">
         <div className="flex items-center justify-between border-b border-slate-300 pb-3">
-          <h3 className="text-base font-bold text-foreground">Cement Stock Threshold Alerts</h3>
-          <span className="text-xs text-muted-foreground">Automated inventory triggers</span>
+          <h3 className="text-base font-bold text-foreground">Inventory Thresholds &amp; Cash Opening Balance</h3>
+          <span className="text-xs text-muted-foreground">Automated stock &amp; cash drawer triggers</span>
         </div>
 
         <form onSubmit={handleSaveThresholds} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="p-3.5 rounded border border-amber-300 bg-amber-50">
               <label className="fiseha-label text-amber-900 font-bold">
-                Low Stock Warning (Bags)
+                Cement Low Warning (Bags)
               </label>
               <input
                 type="number"
@@ -406,12 +740,12 @@ export function SettingsView() {
                 onChange={(e) => setThresholds({ ...thresholds, cement_low_threshold: Number(e.target.value) })}
                 className="fiseha-input font-bold"
               />
-              <p className="text-[11px] text-muted-foreground mt-1">Triggers warning badge in sidebar &amp; dashboard</p>
+              <p className="text-[11px] text-muted-foreground mt-1">Triggers low-stock alert badge</p>
             </div>
 
             <div className="p-3.5 rounded border border-red-300 bg-red-50">
               <label className="fiseha-label text-red-900 font-bold">
-                Critical Emergency Alert (Bags)
+                Cement Critical Alert (Bags)
               </label>
               <input
                 type="number"
@@ -420,7 +754,22 @@ export function SettingsView() {
                 onChange={(e) => setThresholds({ ...thresholds, cement_critical_threshold: Number(e.target.value) })}
                 className="fiseha-input font-bold"
               />
-              <p className="text-[11px] text-muted-foreground mt-1">Triggers emergency procurement banners</p>
+              <p className="text-[11px] text-muted-foreground mt-1">Triggers emergency procurement alerts</p>
+            </div>
+
+            <div className="p-3.5 rounded border border-slate-300 bg-slate-50">
+              <label className="fiseha-label text-slate-900 font-bold">
+                Pumice Low Alert (Trucks)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.5"
+                value={thresholds.pumice_low_threshold}
+                onChange={(e) => setThresholds({ ...thresholds, pumice_low_threshold: Number(e.target.value) })}
+                className="fiseha-input font-bold"
+              />
+              <p className="text-[11px] text-muted-foreground mt-1">Set above 0 to alert when yard pumice runs low</p>
             </div>
           </div>
 
@@ -429,6 +778,27 @@ export function SettingsView() {
               Save Thresholds
             </Button>
           </div>
+        </form>
+
+        <form onSubmit={handleSaveCashOpeningBalance} className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div className="flex-1 max-w-sm">
+            <label className="fiseha-label font-bold text-foreground">
+              Cash on Hand Opening Balance ({company.currency || "ETB"})
+            </label>
+            <input
+              type="number"
+              step="0.01"
+              value={cashOpeningInput}
+              onChange={(e) => setCashOpeningInput(e.target.value)}
+              className="fiseha-input font-mono font-bold"
+            />
+            <p className="text-[11px] text-muted-foreground mt-1">
+              Starting physical cash before recorded receipts/expenses on the Cash Book ledger.
+            </p>
+          </div>
+          <Button type="submit" variant="outline" className="text-xs font-bold shrink-0">
+            Save Cash Opening Balance
+          </Button>
         </form>
       </div>
 
@@ -516,34 +886,57 @@ export function SettingsView() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
                 <div className="sm:col-span-2">
-                  <label className="fiseha-label">Plant Physical Address</label>
+                  <label className="fiseha-label">Address (አድራሻ)</label>
                   <input
                     type="text"
+                    placeholder="e.g. Addis Ababa / Bole"
                     value={formData.address}
                     onChange={(e) => setFormData({ ...formData, address: e.target.value })}
                     className="fiseha-input"
                   />
                 </div>
                 <div>
-                  <label className="fiseha-label">City / Region</label>
+                  <label className="fiseha-label">Subcity (ክ/ከተማ)</label>
                   <input
                     type="text"
-                    value={formData.city}
-                    onChange={(e) => setFormData({ ...formData, city: e.target.value })}
+                    placeholder="e.g. Lemi Kura"
+                    value={formData.subcity}
+                    onChange={(e) => setFormData({ ...formData, subcity: e.target.value })}
                     className="fiseha-input"
                   />
                 </div>
                 <div>
-                  <label className="fiseha-label">Country</label>
+                  <label className="fiseha-label">Woreda (ወረዳ)</label>
                   <input
                     type="text"
-                    value={formData.country}
-                    onChange={(e) => setFormData({ ...formData, country: e.target.value })}
+                    placeholder="e.g. 08"
+                    value={formData.woreda}
+                    onChange={(e) => setFormData({ ...formData, woreda: e.target.value })}
                     className="fiseha-input"
                   />
                 </div>
+                <div>
+                  <label className="fiseha-label">H.No (የቤ.ቁ)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 123"
+                    value={formData.house_no}
+                    onChange={(e) => setFormData({ ...formData, house_no: e.target.value })}
+                    className="fiseha-input"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="fiseha-label">Country</label>
+                <input
+                  type="text"
+                  value={formData.country}
+                  onChange={(e) => setFormData({ ...formData, country: e.target.value })}
+                  className="fiseha-input w-full sm:w-48"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -700,6 +1093,163 @@ export function SettingsView() {
             <input type="file" accept=".json" onChange={handleImportFile} className="hidden" />
           </label>
         </div>
+
+        {/* Automatic Recovery Snapshots */}
+        <div className="pt-4 border-t border-slate-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-black uppercase tracking-wider text-foreground">
+                Automatic Local Recovery Snapshots ({snapshots.length}/5)
+              </h4>
+              <p className="text-[11px] text-muted-foreground">
+                Rolling checkpoints auto-saved every 10 minutes and before restores/resets.
+                {isDesktop ? " Desktop app also keeps the last 10 .db backups in AppData\\Local\\FISEHA\\backups on close." : ""}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                try {
+                  const bundle = JSON.parse(backupData()) as Record<string, unknown>;
+                  const saved = saveAutoSnapshot("Manual Checkpoint", bundle);
+                  if (saved) {
+                    notify.success("Local recovery snapshot saved.");
+                  } else {
+                    notify.info("Add factory records before saving a recovery checkpoint.");
+                  }
+                } catch {
+                  notify.error("Failed to create recovery snapshot.");
+                }
+              }}
+              className="text-xs font-bold"
+            >
+              + Save Checkpoint Now
+            </Button>
+          </div>
+
+          {snapshots.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground italic">
+              No automatic recovery checkpoints saved yet. Click "Save Checkpoint Now" or wait for the first automatic checkpoint.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-200 rounded border border-slate-300 bg-slate-50">
+              {snapshots.map((snap) => (
+                <div key={snap.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-bold text-foreground">{snap.reason}</span>
+                    <span className="mx-2 text-slate-400">·</span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {new Date(snap.createdAt).toLocaleString()}
+                    </span>
+                    <span className="mx-2 text-slate-400">·</span>
+                    <span className="font-mono text-[11px] text-slate-600">
+                      {Math.max(1, Math.round((snap.sizeBytes || 0) / 1024))} KB
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const payload = getAutoSnapshotPayload(snap.id);
+                        if (!payload) {
+                          notify.error("Snapshot payload is missing.");
+                          return;
+                        }
+                        requestGuardedAction({
+                          title: "Restore Recovery Snapshot",
+                          description: `Restore checkpoint "${snap.reason}" from ${new Date(snap.createdAt).toLocaleString()}?`,
+                          confirmLabel: "Restore Snapshot",
+                          confirmPhrase: "RESTORE",
+                          danger: true,
+                          onConfirm: () => {
+                            const ok = restoreData(payload);
+                            if (ok) notify.success("Factory state restored from local snapshot.");
+                          },
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded bg-slate-900 text-white text-[11px] font-bold hover:bg-black cursor-pointer"
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        deleteAutoSnapshot(snap.id);
+                        notify.success("Snapshot removed.");
+                      }}
+                      className="px-2 py-0.5 rounded border border-slate-300 bg-white text-[11px] font-bold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Security & Owner PIN Protection */}
+      <div className="fiseha-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-3">
+          <div>
+            <h3 className="text-base font-bold text-foreground">Owner Security PIN &amp; Safeguards</h3>
+            <p className="text-xs text-muted-foreground">
+              Protects backup restores, opening-balance edits, and destructive reset/clear actions.
+            </p>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
+              company.owner_security_pin
+                ? "bg-emerald-50 border-emerald-300 text-emerald-800"
+                : "bg-slate-100 border-slate-300 text-slate-700"
+            }`}
+          >
+            {company.owner_security_pin ? "PIN Protection Active" : "PIN Not Set (Phrase Confirmation)"}
+          </span>
+        </div>
+
+        <form onSubmit={handleSetOwnerPin} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label className="fiseha-label">
+              {company.owner_security_pin ? "New Owner PIN (min 4 chars)" : "Set Owner Security PIN"}
+            </label>
+            <input
+              type="password"
+              value={newOwnerPinInput}
+              onChange={(e) => setNewOwnerPinInput(e.target.value)}
+              placeholder="Enter 4+ digit PIN"
+              className="fiseha-input font-mono"
+            />
+          </div>
+          <div>
+            <label className="fiseha-label">Confirm PIN</label>
+            <input
+              type="password"
+              value={confirmOwnerPinInput}
+              onChange={(e) => setConfirmOwnerPinInput(e.target.value)}
+              placeholder="Re-enter PIN"
+              className="fiseha-input font-mono"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="submit" className="text-xs font-bold">
+              {company.owner_security_pin ? "Change PIN" : "Enable PIN"}
+            </Button>
+            {company.owner_security_pin && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleRemoveOwnerPin}
+                className="text-xs font-bold text-rose-700 border-rose-300 hover:bg-rose-50"
+              >
+                Remove PIN
+              </Button>
+            )}
+          </div>
+        </form>
       </div>
 
       {/* Keyboard Shortcuts Customization */}
@@ -759,6 +1309,72 @@ export function SettingsView() {
           ))}
         </div>
       </div>
+
+      {/* Danger Zone: Protected Reset & Wipe */}
+      <div className="fiseha-card p-5 border border-rose-300 bg-rose-50/50 space-y-3">
+        <div className="border-b border-rose-200 pb-2.5">
+          <h3 className="text-base font-black text-rose-800">Danger Zone — Reset &amp; Wipe Controls</h3>
+          <p className="text-xs text-rose-900">
+            Protected actions. An automatic recovery checkpoint is saved before any reset runs.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() =>
+              requestGuardedAction({
+                title: "Reset Operational Transactions",
+                description:
+                  "Clears operational records (sales, orders, productions, expenses, payroll, stock movements, and tax entries) while keeping Company Profile, Bank Accounts, HCB Types, and Customer Profiles.",
+                confirmLabel: "Reset Dashboard Data",
+                confirmPhrase: "RESET",
+                danger: true,
+                onConfirm: () => resetDashboardNumbers(),
+              })
+            }
+            className="text-xs font-bold border-rose-400 text-rose-800 bg-white hover:bg-rose-100"
+          >
+            Reset Dashboard Numbers
+          </Button>
+
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={() =>
+              requestGuardedAction({
+                title: "Clear All Factory Data",
+                description:
+                  "Permanently wipes all operational records, customers, vendors, proformas, letters, and saved extras (keeps only Company Profile, Machines, HCB Types & Labour Rates).",
+                confirmLabel: "Clear Everything",
+                confirmPhrase: "CLEAR",
+                danger: true,
+                onConfirm: () => clearAllData(),
+              })
+            }
+            className="text-xs font-bold"
+          >
+            Clear All Data
+          </Button>
+        </div>
+      </div>
+
+      <OwnerPinDialog
+        open={Boolean(pinGuard)}
+        title={pinGuard?.title || ""}
+        description={pinGuard?.description || ""}
+        confirmLabel={pinGuard?.confirmLabel || "Confirm"}
+        confirmPhrase={pinGuard?.confirmPhrase || "CONFIRM"}
+        ownerPin={company.owner_security_pin}
+        danger={Boolean(pinGuard?.danger)}
+        onConfirm={() => {
+          const fn = pinGuard?.onConfirm;
+          setPinGuard(null);
+          fn?.();
+        }}
+        onCancel={() => setPinGuard(null)}
+      />
 
       <KeyboardShortcutsModal
         open={shortcutsEditorOpen}
@@ -1039,6 +1655,134 @@ export function SettingsView() {
                 >
                   Save Block Type
                 </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Bank Account Modal */}
+      {bankModalOpen && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 flex items-center justify-center p-4">
+          <div className="glass-popup max-w-md w-full p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-300 pb-2.5">
+              <div>
+                <h3 className="text-sm font-black uppercase text-foreground">
+                  {editingBank ? "Edit Bank Account" : "Add Bank Account"}
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  This account will appear in Payment Method lists and the Bank Statement report
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setBankModalOpen(false);
+                  setEditingBank(null);
+                }}
+                className="px-2 py-0.5 rounded border border-slate-300 bg-slate-50 text-xs font-bold text-slate-700 hover:bg-slate-200 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveBankAccount} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-foreground mb-1">
+                  Bank Name <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. CBE, Awash Bank, Bank of Abyssinia, Dashen"
+                  value={bankNameInput}
+                  onChange={(e) => setBankNameInput(e.target.value)}
+                  className="fiseha-input h-9 text-xs font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-foreground mb-1">
+                  Account Number <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. 1000123456789"
+                  value={bankAccountNumberInput}
+                  onChange={(e) => setBankAccountNumberInput(e.target.value)}
+                  className="fiseha-input h-9 text-xs font-mono font-bold"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-foreground mb-1">
+                    Account Holder
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Fiseha Birhane"
+                    value={bankHolderInput}
+                    onChange={(e) => setBankHolderInput(e.target.value)}
+                    className="fiseha-input h-9 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-foreground mb-1">
+                    Opening Balance (Br)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={bankOpeningBalanceInput}
+                    onChange={(e) => setBankOpeningBalanceInput(e.target.value)}
+                    className="fiseha-input h-9 text-xs font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-foreground mb-1">
+                  Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Main operating account"
+                  value={bankNotesInput}
+                  onChange={(e) => setBankNotesInput(e.target.value)}
+                  className="fiseha-input h-9 text-xs"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-300">
+                {editingBank ? (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteBankAccount(editingBank)}
+                    className="text-xs font-bold text-red-700 hover:bg-red-50 px-3 py-1.5 rounded border border-red-300 cursor-pointer"
+                  >
+                    Delete Bank
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setBankModalOpen(false);
+                      setEditingBank(null);
+                    }}
+                    className="cursor-pointer text-xs"
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" className="cursor-pointer text-xs font-bold">
+                    {editingBank ? "Save Bank Account" : "Add Bank Account"}
+                  </Button>
+                </div>
               </div>
             </form>
           </div>

@@ -12,9 +12,9 @@
     <ApplicationIcon>Resources\fiseha.ico</ApplicationIcon>
     <Company>FISEHA HCB FACTORY</Company>
     <Product>FISEHA Manufacturing Management System</Product>
-    <Version>2.1.18</Version>
-    <FileVersion>2.1.18.0</FileVersion>
-    <AssemblyVersion>2.1.18.0</AssemblyVersion>
+    <Version>3.0.0</Version>
+    <FileVersion>3.0.0.0</FileVersion>
+    <AssemblyVersion>3.0.0.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>

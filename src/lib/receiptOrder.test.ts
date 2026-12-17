@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getNextReceiptCode, sortPaymentsAsc } from "./receiptOrder";
+import { getNextReceiptCode, getNextLabourVoucherCode, sortPaymentsAsc } from "./receiptOrder";
 
 test("getNextReceiptCode starts from REC-001 and increments sequentially", () => {
   assert.equal(getNextReceiptCode([]), "REC-001");
@@ -36,5 +36,20 @@ test("sortPaymentsAsc sorts receipts strictly in ascending REC-001..REC-005 orde
   assert.deepEqual(
     sorted.map((p) => p.reference_number),
     ["REC-001", "REC-002", "REC-003", "REC-004", "REC-005"]
+  );
+});
+
+test("getNextLabourVoucherCode starts at LP-0001, increments sequentially, and skips legacy 6-digit timestamp codes", () => {
+  assert.equal(getNextLabourVoucherCode([]), "LP-0001");
+  assert.equal(getNextLabourVoucherCode([{ voucher_no: "LP-0001" }]), "LP-0002");
+  assert.equal(
+    getNextLabourVoucherCode([{ voucher_no: "LP-0001" }, { voucher_no: "LP-0009" }]),
+    "LP-0010"
+  );
+  const legacyTimestamp = [{ voucher_no: "LP-482910" }, { voucher_no: "LP-910234" }];
+  assert.equal(getNextLabourVoucherCode(legacyTimestamp), "LP-0001");
+  assert.equal(
+    getNextLabourVoucherCode([...legacyTimestamp, { voucher_no: "LP-0001" }]),
+    "LP-0002"
   );
 });

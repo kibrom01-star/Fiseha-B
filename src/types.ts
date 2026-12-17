@@ -1,3 +1,14 @@
+export type PaymentMethod = "Cash" | "Transfer" | (string & {});
+
+export interface BankAccount {
+  id: string;
+  bank_name: string;
+  account_number: string;
+  account_holder?: string;
+  opening_balance: number;
+  notes?: string;
+}
+
 export interface CompanySettings {
   app_name: string;
   subtitle: string;
@@ -7,13 +18,21 @@ export interface CompanySettings {
   phone: string;
   email: string;
   address: string;
+  subcity?: string;
+  woreda?: string;
+  house_no?: string;
   city: string;
   country: string;
   currency: string;
   date_format: string;
   cement_low_threshold: number; // default 50 bags
   cement_critical_threshold: number; // default 8 bags
+  pumice_low_threshold?: number; // optional low stock threshold in trucks
+  cash_opening_balance?: number; // Cash-on-hand opening balance in ETB
+  owner_security_pin?: string; // Optional Owner PIN protecting destructive actions
   bank_account?: string;
+  bank_accounts?: BankAccount[];
+  hidden_bank_statement_ids?: string[];
 }
 
 export interface Machine {
@@ -94,10 +113,14 @@ export interface OrderDispatch {
   created_sale_id?: string;
   sale_invoice_no?: string;
   fs_no?: string;
+  wht_fs_no?: string;
+  tax_invoice_date?: string;
+  tax_batch_id?: string;
   paid_amount?: number;
-  payment_method?: "Cash" | "Transfer";
+  payment_method?: PaymentMethod;
   unit_price?: number;
   with_vat?: boolean;
+  has_tax_attachment?: boolean;
   with_wht?: boolean;
   wht_amount?: number;
   notes?: string;
@@ -113,6 +136,7 @@ export interface Customer {
   truck_plate?: string;
   driver_name?: string;
   account_type?: "Corporate" | "Individual";
+  invoice_prefix?: string; // Optional delivery prefix exception (e.g. "SAN"); defaults to normal "GDN"
   credit_limit?: number; // Maximum allowed credit balance in ETB
   notes?: string;
   password_pin?: string;
@@ -130,7 +154,7 @@ export interface CustomerLedgerEntry {
   debit: number;
   credit: number;
   runningBalance: number;
-  method?: "Cash" | "Transfer";
+  method?: PaymentMethod;
   sale_id?: string;
   invoice_no?: string;
 }
@@ -184,8 +208,12 @@ export interface CustomerOrder {
   // Price set by Owner
   unit_price?: number;
   with_vat?: boolean;
+  has_tax_attachment?: boolean;
+  fs_no?: string;
+  wht_fs_no?: string;
   with_wht?: boolean;
   wht_amount?: number;
+  gross_total?: number;
   delivery_fee?: number;
   total_price?: number;
   price_set_by?: string;
@@ -198,7 +226,7 @@ export interface CustomerOrder {
   created_sale_id?: string;
   sale_invoice_no?: string;
   paid_amount?: number;
-  payment_method?: "Cash" | "Transfer";
+  payment_method?: PaymentMethod;
 
   created_at: string;
 }
@@ -206,8 +234,9 @@ export interface CustomerOrder {
 export interface CustomerPayment {
   id: string;
   sale_id: string;
+  batch_id?: string;
   amount: number;
-  method: "Cash" | "Transfer";
+  method: PaymentMethod;
   reference_number?: string;
   reference_no?: string;
   date: string;
@@ -226,6 +255,9 @@ export interface SaleRecord {
   id: string;
   invoice_no: string;
   fs_no?: string;
+  wht_fs_no?: string;
+  tax_invoice_date?: string;
+  tax_batch_id?: string;
   date: string;
   customer_id: string;
   customer_name: string;
@@ -237,6 +269,7 @@ export interface SaleRecord {
   unit_price: number;
   items?: SaleItem[]; // Supports 1-4 HCB block types on a single sales invoice
   with_vat?: boolean;
+  has_tax_attachment?: boolean;
   with_wht?: boolean;
   wht_amount?: number;
   total_price: number;
@@ -264,7 +297,7 @@ export interface MaterialPurchase {
   total_price: number;
   payment_status?: "Paid" | "Partial" | "Credit";
   paid_amount?: number;
-  payment_method: "Cash" | "Transfer";
+  payment_method: PaymentMethod;
   unloaded_by_labour?: boolean; // Defaults to true for cement
   unloading_rate?: number;
   reference_no?: string;
@@ -286,7 +319,7 @@ export interface PumicePurchase {
   total_price: number;
   payment_status: "Paid" | "Partial" | "Credit";
   paid_amount: number;
-  payment_method: "Cash" | "Transfer";
+  payment_method: PaymentMethod;
   reference_no?: string;
   notes?: string;
   created_at: string;
@@ -324,15 +357,18 @@ export interface ExpenseRecord {
     | "Transport"
     | "Machine Maintenance"
     | "Machine Repair"
+    | "Office & Administration"
     | "Rent"
     | "Water"
+    | "% of VAT"
     | "Other";
   title: string;
   price: number;
   paid_to: string;
-  payment_method: "Cash" | "Transfer";
+  payment_method: PaymentMethod;
   receipt_no?: string;
   notes?: string;
+  linked_vat_purchase_id?: string;
   created_at: string;
 }
 
@@ -374,7 +410,7 @@ export interface LabourPayment {
   quantity_or_units: number; // e.g. 500 panels, 2 days, 1 week
   unit_rate: number;
   total_amount: number;
-  payment_method: "Cash" | "Transfer";
+  payment_method: PaymentMethod;
   voucher_no?: string;
   notes?: string;
   created_at: string;
@@ -394,12 +430,13 @@ export interface AuditLogEntry {
 
 export interface SupplierPayment {
   id: string;
+  batch_id?: string;
   date: string;
   supplier_name: string;
   purchase_id?: string;
   material_name?: string;
   amount: number;
-  method: "Cash" | "Transfer";
+  method: PaymentMethod;
   reference_no?: string;
   notes?: string;
   created_at: string;
@@ -427,7 +464,7 @@ export interface MachineEfficiencyStats {
 
 export interface SystemAlert {
   id: string;
-  category: "cement" | "hcb" | "customer_credit" | "supplier_credit";
+  category: "cement" | "hcb" | "pumice" | "customer_credit" | "supplier_credit";
   severity: "critical" | "warning";
   title: string;
   description: string;
@@ -499,10 +536,13 @@ export interface OfficialLetter {
   updated_at?: string;
 }
 
+export type AgreementFontSize = 12 | 14 | 16 | 18;
+
 export interface SupplyAgreement {
   id: string;
   contract_no: string;
   date: string; // YYYY-MM-DD (ISO)
+  font_size?: AgreementFontSize;
   supplier_name?: string;
   supplier_address?: string;
   supplier_city?: string;
@@ -510,6 +550,7 @@ export interface SupplyAgreement {
   supplier_house_no?: string;
   supplier_tin?: string;
   supplier_phone?: string;
+  customer_id?: string;
   customer_name: string;
   customer_address?: string;
   customer_city?: string;
@@ -531,4 +572,100 @@ export interface SupplyAgreement {
   section_5_custom_text?: string;
   created_at: string;
   updated_at?: string;
+}
+
+export interface VatPurchaseRecord {
+  id: string;
+  date: string;
+  supplier_name: string;
+  supplier_tin?: string;
+  invoice_no: string;
+  fs_no?: string;
+  wht_fs_no?: string;
+  material_or_service: string;
+  before_vat_amount: number;
+  vat_amount: number;
+  with_wht: boolean;
+  wht_amount: number;
+  total_amount: number;
+  payment_method?: PaymentMethod;
+  payment_status?: "Paid" | "Unpaid" | "Partial";
+  return_enabled?: boolean;
+  return_account?: PaymentMethod;
+  vat_deduction_pct?: number;
+  vat_deduction_amount?: number;
+  returned_amount?: number;
+  linked_expense_id?: string;
+  is_expense?: boolean;
+  expense_type?: ExpenseRecord["expense_type"];
+  expense_description?: string;
+  linked_purchase_expense_id?: string;
+  notes?: string;
+  created_at?: string;
+}
+
+export interface PayrollTaxRecord {
+  id: string;
+  period: string;
+  date: string;
+  department_or_group: string;
+  gross_salary?: number;
+  total_payable: number;
+  status: "Declared & Unpaid" | "Paid to Revenue Bureau";
+  notes?: string;
+  created_at?: string;
+}
+
+export interface TaxSettlementRecord {
+  id: string;
+  date: string;
+  tax_type: "Combined Tax Payment" | "VAT Settlement" | "Withholding Tax" | "Payroll Tax" | string;
+  tax_period: string;
+  amount_paid: number;
+  payment_method: string;
+  reference_no: string;
+  tax_office?: string;
+  notes?: string;
+  created_at?: string;
+}
+
+export interface ManualVatSaleRecord {
+  id: string;
+  date: string;
+  invoice_no: string;
+  fs_no?: string;
+  wht_fs_no?: string;
+  customer_name: string;
+  customer_tin?: string;
+  before_vat_amount: number;
+  with_vat: boolean;
+  vat_amount: number;
+  with_wht: boolean;
+  wht_amount: number;
+  total_amount: number;
+  deposit_account?: PaymentMethod;
+  notes?: string;
+  created_at?: string;
+}
+
+export interface InternalTransferRecord {
+  id: string;
+  date: string;
+  entry_type?: "transfer" | "deposit";
+  from_account: PaymentMethod; // "Cash", bank label/id, or external deposit source when entry_type === "deposit"
+  to_account: PaymentMethod;   // "Cash" or bank label/id
+  amount: number;
+  reference_no?: string;
+  notes?: string;
+  created_at: string;
+}
+
+export interface PumiceStockTransaction {
+  id: string;
+  date: string;
+  type: "Opening Stock" | "Purchase" | "Production Usage" | "Adjustment";
+  quantity_trucks: number; // signed: + for additions, - for usage/reductions
+  ref_id?: string;
+  notes?: string;
+  created_at: string;
 }

@@ -3,13 +3,17 @@ import type {
   HcbType,
   LabourPayment,
   Machine,
+  ManualVatSaleRecord,
   MaterialPurchase,
   CustomerPayment,
   ProductionRecord,
   PumicePurchase,
   SaleRecord,
+  TaxSettlementRecord,
+  VatPurchaseRecord,
 } from "../types";
 import { getSaleNetRevenue, getSundayToSaturdayWeek, inRange, isoDate } from "./format";
+import { isBankPaymentMethod, isCashPaymentMethod } from "./bankAccounts";
 import {
   ETHIOPIAN_MONTHS,
   ethiopianToISODate,
@@ -113,11 +117,15 @@ export interface WeeklyReportSummary {
   weekEnd: string;
   profitLoss: {
     revenue: number;
+    blockSalesRevenue: number;
+    manualVatRevenue: number;
     cementPurchaseCost: number;
     pumicePurchaseCost: number;
     otherMaterialPurchaseCost: number;
     labourCost: number;
     expenseCost: number;
+    vatPurchaseCost: number;
+    taxCost: number;
     totalCosts: number;
     netProfitLoss: number;
     isProfit: boolean;
@@ -133,11 +141,16 @@ export interface WeeklyReportSummary {
     cementCostPerBlock: number | null;
     pumiceCostPerBlock: number | null;
     otherMaterialCostPerBlock: number | null;
-    labourPerBlock: number | null; // labourTotal / goodBlocks
-    expensePerBlock: number | null; // expenseTotal / goodBlocks
-    totalCostPerBlock: number | null; // cementCostPerBlock + pumiceCostPerBlock + otherMaterialCostPerBlock + labourPerBlock + expensePerBlock
+    labourPerBlock: number | null; // factoryLabourAmount / goodBlocks
+    officeAdminSalaryPerBlock: number | null; // officeAdminSalaryAmount / goodBlocks
+    electricityPerBlock: number | null; // electricityAmount / goodBlocks
+    landRentPerBlock: number | null; // landRentAmount / goodBlocks
+    expensePerBlock: number | null; // remainingExpensesAmount / goodBlocks
+    vatPurchasePerBlock: number | null; // net unreturned vatPurchaseCost / goodBlocks
+    taxPerBlock: number | null; // taxCost / goodBlocks
+    totalCostPerBlock: number | null; // sum of all per-block cost components above
     cashSpendPerBlock: number | null; // totalWeeklyCosts / goodBlocks
-    avgSellingPrice: number | null; // salesRevenue / blocksSold
+    avgSellingPrice: number | null; // blockSalesRevenue / blocksSold
     profitPerBlock: number | null; // avgSellingPrice - totalCostPerBlock
     sellingPriceMarginPct: number | null; // (profitPerBlock / avgSellingPrice) * 100
     isSellingPriceProfitable: boolean | null; // profitPerBlock > 0
@@ -171,6 +184,9 @@ export interface WeeklyReportSummary {
   expenses: {
     count: number;
     totalAmount: number;
+    electricityAmount: number;
+    landRentAmount: number;
+    remainingAmount: number;
     byCategory: WeeklyExpenseByCategory[];
     records: ExpenseRecord[];
   };
@@ -194,6 +210,8 @@ export interface WeeklyReportSummary {
   labourPayments: {
     paymentsCount: number;
     totalAmount: number;
+    factoryLabourAmount: number;
+    officeAdminSalaryAmount: number;
     producePanelAmount: number;
     operatorsAmount: number;
     loadingAmount: number;
@@ -211,6 +229,28 @@ export interface WeeklyReportSummary {
     byMachine: WeeklyPumiceByMachine[];
     records: PumicePurchase[];
   };
+  taxSettlements: {
+    count: number;
+    totalAmount: number;
+    records: TaxSettlementRecord[];
+  };
+  manualVatSales: {
+    count: number;
+    netRevenue: number;
+    cashCollected: number;
+    transferCollected: number;
+    vatAmount: number;
+    records: ManualVatSaleRecord[];
+  };
+  vatPurchases: {
+    count: number;
+    paidCount: number;
+    paidOutAmount: number;
+    returnedAmount: number;
+    netCost: number;
+    inputVatTotal: number;
+    records: VatPurchaseRecord[];
+  };
 }
 
 export interface WeeklyReportInput {
@@ -224,6 +264,9 @@ export interface WeeklyReportInput {
   materialPurchases: MaterialPurchase[];
   labourPayments: LabourPayment[];
   pumicePurchases: PumicePurchase[];
+  taxSettlements?: TaxSettlementRecord[];
+  manualVatSales?: ManualVatSaleRecord[];
+  vatPurchases?: VatPurchaseRecord[];
   hcbTypes: HcbType[];
   machines: Machine[];
 }
@@ -237,6 +280,23 @@ function getPurchasePaidAmount(item: {
     return Number(item.paid_amount) || 0;
   }
   return item.payment_status === "Paid" ? Number(item.total_price) || 0 : 0;
+}
+
+function isElectricityExpense(expense: ExpenseRecord): boolean {
+  const typeLower = (expense.expense_type || "").toLowerCase();
+  const titleLower = (expense.title || "").toLowerCase();
+  return typeLower.includes("electric") || titleLower.includes("electric");
+}
+
+function isLandRentExpense(expense: ExpenseRecord): boolean {
+  const typeLower = (expense.expense_type || "").toLowerCase();
+  const titleLower = (expense.title || "").toLowerCase();
+  return (
+    typeLower === "rent" ||
+    typeLower.includes("land rent") ||
+    titleLower.includes("land rent") ||
+    titleLower.includes("yard rent")
+  );
 }
 
 export function shiftWeekStartISO(weekStartISO: string, deltaWeeks: number): {
@@ -377,6 +437,9 @@ export function collectAvailablePeriods(
     materialPurchases: MaterialPurchase[];
     labourPayments: LabourPayment[];
     pumicePurchases: PumicePurchase[];
+    taxSettlements?: TaxSettlementRecord[];
+    manualVatSales?: ManualVatSaleRecord[];
+    vatPurchases?: VatPurchaseRecord[];
     referenceDate?: Date;
   }
 ): ReportPeriodRange[] {
@@ -401,6 +464,9 @@ export function collectAvailablePeriods(
   params.materialPurchases.forEach((m) => registerDate(m.date));
   params.pumicePurchases.forEach((p) => registerDate(p.date));
   params.labourPayments.forEach((l) => registerDate(l.week_start || l.date));
+  (params.taxSettlements || []).forEach((ts) => registerDate(ts.date));
+  (params.manualVatSales || []).forEach((ms) => registerDate(ms.date));
+  (params.vatPurchases || []).forEach((vp) => registerDate(vp.date));
 
   return Array.from(map.values()).sort((a, b) => b.start.localeCompare(a.start));
 }
@@ -412,6 +478,9 @@ export function collectAvailableWeeks(params: {
   materialPurchases: MaterialPurchase[];
   labourPayments: LabourPayment[];
   pumicePurchases: PumicePurchase[];
+  taxSettlements?: TaxSettlementRecord[];
+  manualVatSales?: ManualVatSaleRecord[];
+  vatPurchases?: VatPurchaseRecord[];
   referenceDate?: Date;
 }): Array<{ weekStart: string; weekEnd: string }> {
   return collectAvailablePeriods("weekly", params).map((p) => ({
@@ -432,6 +501,9 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     materialPurchases,
     labourPayments,
     pumicePurchases,
+    taxSettlements = [],
+    manualVatSales = [],
+    vatPurchases = [],
     hcbTypes,
     machines,
   } = input;
@@ -603,26 +675,67 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     .sort((a, b) => b.revenue - a.revenue);
 
   const weekPayments = payments.filter((p) => inRange(p.date, weekStart, weekEnd));
-  const cashCollected = weekPayments
-    .filter((p) => p.method === "Cash")
+  const receiptCashCollected = weekPayments
+    .filter((p) => isCashPaymentMethod(p.method))
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-  const transferCollected = weekPayments
-    .filter((p) => p.method === "Transfer")
+  const receiptTransferCollected = weekPayments
+    .filter((p) => isBankPaymentMethod(p.method))
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-  const totalCollected = cashCollected + transferCollected;
+
+  // 2B. MANUAL VAT SALES (net of WHT, aligned with Bank Statement & Cash Book)
+  const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+  const weekManualVatSales = manualVatSales.filter((ms) => inRange(ms.date, weekStart, weekEnd));
+  let manualVatRevenue = 0;
+  let manualVatCashCollected = 0;
+  let manualVatTransferCollected = 0;
+  let manualVatAmountTotal = 0;
+  weekManualVatSales.forEach((ms) => {
+    const wht = ms.with_wht ? Number(ms.wht_amount) || 0 : 0;
+    const netAmt = Math.max(0, round2((Number(ms.total_amount) || 0) - wht));
+    manualVatRevenue += netAmt;
+    if (ms.with_vat) {
+      manualVatAmountTotal += Number(ms.vat_amount) || 0;
+    }
+    const acct = ms.deposit_account || "Cash";
+    if (isCashPaymentMethod(acct)) {
+      manualVatCashCollected += netAmt;
+    } else if (isBankPaymentMethod(acct)) {
+      manualVatTransferCollected += netAmt;
+    }
+  });
+  manualVatRevenue = round2(manualVatRevenue);
+  manualVatCashCollected = round2(manualVatCashCollected);
+  manualVatTransferCollected = round2(manualVatTransferCollected);
+  manualVatAmountTotal = round2(manualVatAmountTotal);
+
+  const cashCollected = round2(receiptCashCollected + manualVatCashCollected);
+  const transferCollected = round2(receiptTransferCollected + manualVatTransferCollected);
+  const totalCollected = round2(cashCollected + transferCollected);
+  const combinedSalesRevenue = round2(totalSalesRevenue + manualVatRevenue);
 
   const avgSellingPrice = totalBlocksSold > 0 ? totalSalesRevenue / totalBlocksSold : null;
 
   // 3. EXPENSES
   const weekExpenses = expenses.filter((e) => inRange(e.date, weekStart, weekEnd));
   const totalExpensesAmount = weekExpenses.reduce((sum, e) => sum + (Number(e.price) || 0), 0);
+  let electricityAmount = 0;
+  let landRentAmount = 0;
+  let remainingExpensesAmount = 0;
   const expCatMap = new Map<string, { count: number; total: number }>();
   weekExpenses.forEach((e) => {
+    const price = Number(e.price) || 0;
+    if (isElectricityExpense(e)) {
+      electricityAmount += price;
+    } else if (isLandRentExpense(e)) {
+      landRentAmount += price;
+    } else {
+      remainingExpensesAmount += price;
+    }
     const cat = e.expense_type || "Other";
     const cur = expCatMap.get(cat) || { count: 0, total: 0 };
     expCatMap.set(cat, {
       count: cur.count + 1,
-      total: cur.total + (Number(e.price) || 0),
+      total: cur.total + price,
     });
   });
   const expensesByCategory: WeeklyExpenseByCategory[] = Array.from(expCatMap.entries())
@@ -681,6 +794,7 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
   let operatorsAmount = 0;
   let loadingAmount = 0;
   let unloadingAmount = 0;
+  let officeAdminSalaryAmount = 0;
   let otherAmount = 0;
 
   const classifyLabour = (typeStr: string | undefined, amount: number) => {
@@ -693,6 +807,12 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
       loadingAmount += amount;
     } else if (typeLower.includes("unloading")) {
       unloadingAmount += amount;
+    } else if (
+      typeLower.includes("office administration") ||
+      typeLower.includes("office admin") ||
+      typeLower.includes("admin salary")
+    ) {
+      officeAdminSalaryAmount += amount;
     } else {
       otherAmount += amount;
     }
@@ -711,6 +831,7 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
       classifyLabour(p.labour_rate_type, amt);
     }
   });
+  const factoryLabourAmount = Math.max(0, labourTotal - officeAdminSalaryAmount);
 
   // 6. PUMICE PURCHASES
   const weekPumice = pumicePurchases.filter((p) => inRange(p.date, weekStart, weekEnd));
@@ -749,12 +870,98 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
   });
   const pumiceByMachine = Array.from(pumiceMachineMap.values()).sort((a, b) => b.trips - a.trips);
 
+  // 6B. GOVERNMENT TAX PAYMENTS (from Tax & VAT Ledger)
+  const weekTaxSettlements = taxSettlements.filter((ts) => inRange(ts.date, weekStart, weekEnd));
+  const taxCost = weekTaxSettlements.reduce((sum, ts) => sum + (Number(ts.amount_paid) || 0), 0);
+
+  // 6C. VAT PURCHASES (deduplicated against linked % of VAT and full expense rows in weekExpenses)
+  const weekVatPurchases = vatPurchases.filter((vp) => inRange(vp.date, weekStart, weekEnd));
+  const weekExpenseIds = new Set(weekExpenses.map((e) => e.id));
+  const weekLinkedVatReturnPurchaseIds = new Set(
+    weekExpenses
+      .filter(
+        (e) =>
+          e.linked_vat_purchase_id &&
+          e.expense_type === "% of VAT" &&
+          e.payment_method === "Deducted from VAT Return"
+      )
+      .map((e) => e.linked_vat_purchase_id)
+      .filter(Boolean) as string[]
+  );
+  const weekLinkedPurchaseExpenseIds = new Set(
+    weekExpenses
+      .filter(
+        (e) =>
+          e.linked_vat_purchase_id &&
+          !(e.expense_type === "% of VAT" && e.payment_method === "Deducted from VAT Return")
+      )
+      .map((e) => e.linked_vat_purchase_id)
+      .filter(Boolean) as string[]
+  );
+  let vatPurchasesPaidCount = 0;
+  let vatPurchasesPaidOut = 0;
+  let vatPurchasesReturned = 0;
+  let vatPurchaseCost = 0;
+  let vatPurchasesInputVatTotal = 0;
+  weekVatPurchases.forEach((vp) => {
+    vatPurchasesInputVatTotal += Number(vp.vat_amount) || 0;
+    if (vp.payment_status === "Unpaid") return;
+    const wht = vp.with_wht ? Number(vp.wht_amount) || 0 : 0;
+    const netPaid = Math.max(0, round2((Number(vp.total_amount) || 0) - wht));
+    if (netPaid <= 0) return;
+    vatPurchasesPaidCount += 1;
+    vatPurchasesPaidOut += netPaid;
+
+    let returnedAmt = 0;
+    if (vp.return_enabled) {
+      const vatDeduction =
+        vp.vat_deduction_amount !== undefined
+          ? Number(vp.vat_deduction_amount) || 0
+          : round2((Number(vp.vat_amount) || 0) * ((Number(vp.vat_deduction_pct) || 0) / 100));
+      returnedAmt =
+        vp.returned_amount !== undefined
+          ? Number(vp.returned_amount) || 0
+          : Math.max(0, round2(netPaid - vatDeduction));
+      vatPurchasesReturned += returnedAmt;
+    }
+
+    const hasLinkedPurchaseExpense =
+      Boolean(vp.is_expense) &&
+      ((Boolean(vp.linked_purchase_expense_id) &&
+        weekExpenseIds.has(vp.linked_purchase_expense_id!)) ||
+        weekLinkedPurchaseExpenseIds.has(vp.id));
+    if (hasLinkedPurchaseExpense) {
+      // Full net paid purchase amount is already included inside weekExpenses.
+      return;
+    }
+
+    const hasLinkedReturnExpense =
+      (Boolean(vp.linked_expense_id) && weekExpenseIds.has(vp.linked_expense_id!)) ||
+      weekLinkedVatReturnPurchaseIds.has(vp.id);
+    if (vp.return_enabled && hasLinkedReturnExpense) {
+      // The net fee (% of VAT) is already included inside weekExpenses via linked_vat_purchase_id.
+      return;
+    }
+    vatPurchaseCost += Math.max(0, round2(netPaid - returnedAmt));
+  });
+  vatPurchasesPaidOut = round2(vatPurchasesPaidOut);
+  vatPurchasesReturned = round2(vatPurchasesReturned);
+  vatPurchaseCost = round2(vatPurchaseCost);
+  vatPurchasesInputVatTotal = round2(vatPurchasesInputVatTotal);
+
   // 7. PROFIT OR LOSS
-  const totalCosts =
-    cementTotalCost + pumiceTotalCost + otherMatCost + labourTotal + totalExpensesAmount;
-  const netProfitLoss = totalSalesRevenue - totalCosts;
+  const totalCosts = round2(
+    cementTotalCost +
+      pumiceTotalCost +
+      otherMatCost +
+      labourTotal +
+      totalExpensesAmount +
+      vatPurchaseCost +
+      taxCost
+  );
+  const netProfitLoss = round2(combinedSalesRevenue - totalCosts);
   const isProfit = netProfitLoss >= 0;
-  const marginPct = totalSalesRevenue > 0 ? (netProfitLoss / totalSalesRevenue) * 100 : null;
+  const marginPct = combinedSalesRevenue > 0 ? (netProfitLoss / combinedSalesRevenue) * 100 : null;
 
   // 8. UNIT ECONOMICS & TOTAL COST PER BLOCK
   const blocksPerPumiceTrip = pumiceTotalTrips > 0 ? prodGoodBlocks / pumiceTotalTrips : null;
@@ -762,8 +969,15 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
   const cementBagsPerBlock = prodGoodBlocks > 0 ? prodCementBagsUsed / prodGoodBlocks : null;
   const cementKgPerBlock = prodGoodBlocks > 0 ? (prodCementBagsUsed * 50) / prodGoodBlocks : null;
   const blocksPerCementBag = prodCementBagsUsed > 0 ? prodGoodBlocks / prodCementBagsUsed : null;
-  const labourPerBlock = prodGoodBlocks > 0 ? labourTotal / prodGoodBlocks : null;
-  const expensePerBlock = prodGoodBlocks > 0 ? totalExpensesAmount / prodGoodBlocks : null;
+  const labourPerBlock = prodGoodBlocks > 0 ? factoryLabourAmount / prodGoodBlocks : null;
+  const officeAdminSalaryPerBlock =
+    prodGoodBlocks > 0 ? officeAdminSalaryAmount / prodGoodBlocks : null;
+  const electricityPerBlock = prodGoodBlocks > 0 ? electricityAmount / prodGoodBlocks : null;
+  const landRentPerBlock = prodGoodBlocks > 0 ? landRentAmount / prodGoodBlocks : null;
+  const expensePerBlock = prodGoodBlocks > 0 ? remainingExpensesAmount / prodGoodBlocks : null;
+  const vatPurchasePerBlock =
+    prodGoodBlocks > 0 && vatPurchaseCost > 0 ? vatPurchaseCost / prodGoodBlocks : null;
+  const taxPerBlock = prodGoodBlocks > 0 ? taxCost / prodGoodBlocks : null;
 
   const cementCostPerBlock =
     prodGoodBlocks > 0
@@ -780,7 +994,12 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
         (pumiceCostPerBlock || 0) +
         (otherMaterialCostPerBlock || 0) +
         (labourPerBlock || 0) +
-        (expensePerBlock || 0)
+        (officeAdminSalaryPerBlock || 0) +
+        (electricityPerBlock || 0) +
+        (landRentPerBlock || 0) +
+        (expensePerBlock || 0) +
+        (vatPurchasePerBlock || 0) +
+        (taxPerBlock || 0)
       : null;
 
   const cashSpendPerBlock = prodGoodBlocks > 0 ? totalCosts / prodGoodBlocks : null;
@@ -821,6 +1040,27 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
         costPerBlock: labourPerBlock || 0,
       });
     }
+    if ((officeAdminSalaryPerBlock || 0) > 0) {
+      driverCandidates.push({
+        label: "Office Administration Salary",
+        labelAm: "የቢሮ አስተዳደር ደመወዝ",
+        costPerBlock: officeAdminSalaryPerBlock || 0,
+      });
+    }
+    if ((electricityPerBlock || 0) > 0) {
+      driverCandidates.push({
+        label: "Electricity",
+        labelAm: "ኤሌክትሪክ",
+        costPerBlock: electricityPerBlock || 0,
+      });
+    }
+    if ((landRentPerBlock || 0) > 0) {
+      driverCandidates.push({
+        label: "Land Rent",
+        labelAm: "የመሬት ኪራይ",
+        costPerBlock: landRentPerBlock || 0,
+      });
+    }
     if ((expensePerBlock || 0) > 0) {
       driverCandidates.push({
         label: "Factory Expenses",
@@ -833,6 +1073,13 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
         label: "Other Materials",
         labelAm: "ሌሎች ጥሬ ዕቃዎች",
         costPerBlock: otherMaterialCostPerBlock || 0,
+      });
+    }
+    if ((taxPerBlock || 0) > 0) {
+      driverCandidates.push({
+        label: "Government Tax",
+        labelAm: "የመንግስት ታክስ",
+        costPerBlock: taxPerBlock || 0,
       });
     }
   }
@@ -877,7 +1124,7 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
       (pumiceCostPerBlock || 0) +
       (otherMaterialCostPerBlock || 0) +
       variableLabourPerBlock;
-    const dilutedFixedPerBlock = (totalExpensesAmount + fixedLabour) / scaleTargetGoodBlocks;
+    const dilutedFixedPerBlock = (totalExpensesAmount + taxCost + fixedLabour) / scaleTargetGoodBlocks;
     projectedTotalCostPerBlockAtScale = variablePerBlock + dilutedFixedPerBlock;
   }
 
@@ -996,12 +1243,16 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     weekStart,
     weekEnd,
     profitLoss: {
-      revenue: totalSalesRevenue,
+      revenue: combinedSalesRevenue,
+      blockSalesRevenue: totalSalesRevenue,
+      manualVatRevenue,
       cementPurchaseCost: cementTotalCost,
       pumicePurchaseCost: pumiceTotalCost,
       otherMaterialPurchaseCost: otherMatCost,
       labourCost: labourTotal,
       expenseCost: totalExpensesAmount,
+      vatPurchaseCost,
+      taxCost,
       totalCosts,
       netProfitLoss,
       isProfit,
@@ -1018,7 +1269,12 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
       pumiceCostPerBlock,
       otherMaterialCostPerBlock,
       labourPerBlock,
+      officeAdminSalaryPerBlock,
+      electricityPerBlock,
+      landRentPerBlock,
       expensePerBlock,
+      vatPurchasePerBlock,
+      taxPerBlock,
       totalCostPerBlock,
       cashSpendPerBlock,
       avgSellingPrice,
@@ -1052,7 +1308,7 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     sales: {
       invoicesCount: weekSales.length,
       blocksSold: totalBlocksSold,
-      totalRevenue: totalSalesRevenue,
+      totalRevenue: combinedSalesRevenue,
       avgSellingPrice,
       cashCollected,
       transferCollected,
@@ -1063,6 +1319,9 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     expenses: {
       count: weekExpenses.length,
       totalAmount: totalExpensesAmount,
+      electricityAmount,
+      landRentAmount,
+      remainingAmount: remainingExpensesAmount,
       byCategory: expensesByCategory,
       records: weekExpenses,
     },
@@ -1086,6 +1345,8 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
     labourPayments: {
       paymentsCount: weekLabour.length,
       totalAmount: labourTotal,
+      factoryLabourAmount,
+      officeAdminSalaryAmount,
       producePanelAmount,
       operatorsAmount,
       loadingAmount,
@@ -1103,6 +1364,28 @@ export function computeWeeklyReport(input: WeeklyReportInput): WeeklyReportSumma
       byMachine: pumiceByMachine,
       records: weekPumice,
     },
+    taxSettlements: {
+      count: weekTaxSettlements.length,
+      totalAmount: taxCost,
+      records: weekTaxSettlements,
+    },
+    manualVatSales: {
+      count: weekManualVatSales.length,
+      netRevenue: manualVatRevenue,
+      cashCollected: manualVatCashCollected,
+      transferCollected: manualVatTransferCollected,
+      vatAmount: manualVatAmountTotal,
+      records: weekManualVatSales,
+    },
+    vatPurchases: {
+      count: weekVatPurchases.length,
+      paidCount: vatPurchasesPaidCount,
+      paidOutAmount: vatPurchasesPaidOut,
+      returnedAmount: vatPurchasesReturned,
+      netCost: vatPurchaseCost,
+      inputVatTotal: vatPurchasesInputVatTotal,
+      records: weekVatPurchases,
+    },
   };
 }
 
@@ -1115,6 +1398,7 @@ export type ComparisonDirection = "improved" | "worsened" | "unchanged" | "no_da
 
 export type WeeklyComparisonMetricKey =
   | "blocksPerPumiceTrip"
+  | "cementCostPerBlock"
   | "totalCostPerBlock"
   | "netProfitLoss"
   | "avgSellingPrice"
@@ -1151,7 +1435,10 @@ export function hasWeeklyReportActivity(report: WeeklyReportSummary): boolean {
     report.cementPurchases.deliveriesCount > 0 ||
     report.otherMaterialPurchases.deliveriesCount > 0 ||
     report.pumicePurchases.deliveriesCount > 0 ||
-    report.labourPayments.paymentsCount > 0
+    report.labourPayments.paymentsCount > 0 ||
+    report.taxSettlements.count > 0 ||
+    report.manualVatSales.count > 0 ||
+    report.vatPurchases.count > 0
   );
 }
 
@@ -1234,6 +1521,15 @@ export function computeWeekOverWeekComparison(
       higherIsBetter: true,
       currentValue: current.unitEconomics.blocksPerPumiceTrip,
       previousValue: previous.unitEconomics.blocksPerPumiceTrip,
+    }),
+    buildComparisonMetric({
+      key: "cementCostPerBlock",
+      label: "Cement Cost / Block",
+      labelAm: "የሲሚንቶ ወጪ / ብሎክ",
+      unitKind: "currency_decimal",
+      higherIsBetter: false,
+      currentValue: current.unitEconomics.cementCostPerBlock,
+      previousValue: previous.unitEconomics.cementCostPerBlock,
     }),
     buildComparisonMetric({
       key: "totalCostPerBlock",
@@ -1379,9 +1675,18 @@ export function buildWeeklyReportCsv(
     csvRow([
       "Sales Revenue (+)",
       `${report.sales.blocksSold} blocks (${report.sales.invoicesCount} invoices)`,
-      roundCsvNumber(report.profitLoss.revenue),
+      roundCsvNumber(report.profitLoss.blockSalesRevenue),
     ])
   );
+  if (report.profitLoss.manualVatRevenue > 0) {
+    lines.push(
+      csvRow([
+        "Manual VAT Sales (+)",
+        `${report.manualVatSales.count} VAT entries`,
+        roundCsvNumber(report.profitLoss.manualVatRevenue),
+      ])
+    );
+  }
   lines.push(
     csvRow([
       "Cement Purchases (-)",
@@ -1415,6 +1720,22 @@ export function buildWeeklyReportCsv(
       "Factory Expenses (-)",
       `${report.expenses.count} expense entries`,
       roundCsvNumber(-report.profitLoss.expenseCost),
+    ])
+  );
+  if (report.profitLoss.vatPurchaseCost > 0) {
+    lines.push(
+      csvRow([
+        "VAT Purchases (-)",
+        `${report.vatPurchases.paidCount} paid VAT purchases`,
+        roundCsvNumber(-report.profitLoss.vatPurchaseCost),
+      ])
+    );
+  }
+  lines.push(
+    csvRow([
+      "Government Tax (-)",
+      `${report.taxSettlements.count} tax payments`,
+      roundCsvNumber(-report.profitLoss.taxCost),
     ])
   );
   lines.push(
@@ -1477,8 +1798,36 @@ export function buildWeeklyReportCsv(
   );
   lines.push(
     csvRow([
+      "Salary / Block (Office Admin)",
+      roundCsvNumber(report.unitEconomics.officeAdminSalaryPerBlock),
+      "ETB / block",
+    ])
+  );
+  lines.push(
+    csvRow([
+      "Electricity / Block",
+      roundCsvNumber(report.unitEconomics.electricityPerBlock),
+      "ETB / block",
+    ])
+  );
+  lines.push(
+    csvRow([
+      "Land Rent / Block",
+      roundCsvNumber(report.unitEconomics.landRentPerBlock),
+      "ETB / block",
+    ])
+  );
+  lines.push(
+    csvRow([
       "Expense / Block",
       roundCsvNumber(report.unitEconomics.expensePerBlock),
+      "ETB / block",
+    ])
+  );
+  lines.push(
+    csvRow([
+      "Tax / Block",
+      roundCsvNumber(report.unitEconomics.taxPerBlock),
       "ETB / block",
     ])
   );

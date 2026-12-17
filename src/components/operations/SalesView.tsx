@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useData } from "../../context/DataContext";
-import type { SaleRecord, SaleItem, CustomerOrder } from "../../types";
+import type { SaleRecord, SaleItem, CustomerOrder, PaymentMethod, ProformaInvoice } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { Badge } from "../common/Badge";
@@ -9,18 +9,29 @@ import { ConfirmDialog } from "../common/ConfirmDialog";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import { EmptyState } from "../common/EmptyState";
 import { Pagination } from "../common/Pagination";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
 import {
   formatCurrency,
   formatNumber,
   formatDateWithDay,
+  formatShortDateWithDay,
   formatTime,
   todayISO,
   getNextCustomerInvoiceNumber,
+  getNextFsNumber,
   getCustomerInvoicePrefix,
+  toGdnDocumentNumber,
   normalizeEntityKey,
   getSundayToSaturdayWeek,
+  calculateSaleTaxBreakdown,
+  getSaleVatAmount,
+  getSaleWhtAmount,
+  isBeforeVatWhtEligible,
+  WHT_BEFORE_VAT_THRESHOLD,
 } from "../../lib/format";
+import { isBankPaymentMethod, isCashPaymentMethod } from "../../lib/bankAccounts";
 import { DeliveryInvoiceModal, type DeliveryInvoiceData } from "./DeliveryInvoiceModal";
+import { ConvertToTaxSaleModal, type DeliveryConversionTarget } from "./ConvertToTaxSaleModal";
 import { AutocompleteInput } from "../common/AutocompleteInput";
 import { LoadedByField } from "../common/LoadedByField";
 import { buildSavedCustomerSuggestions, type SavedCustomerSuggestion } from "../../lib/entitySuggestions";
@@ -59,6 +70,8 @@ export interface UnifiedSaleItem {
   paidAmount: number;
   balance: number;
   paymentStatus: "paid" | "partial" | "unpaid";
+  paymentMethods: PaymentMethod[];
+  paymentMethodLabel?: string;
   loadingStatus?: "Loaded by Labour" | "Not Loaded by Labour";
   deliveryLocation?: string;
   truckPlate?: string;
@@ -66,16 +79,25 @@ export interface UnifiedSaleItem {
   dispatcherName?: string;
   notes?: string;
   withVat: boolean;
+  hasTaxAttachment: boolean;
+  withWht: boolean;
+  whtAmount: number;
+  grossTotal: number;
+  taxInvoiceDate?: string;
+  taxBatchId?: string;
   rawSale?: SaleRecord;
   rawOrder?: CustomerOrder;
   rawDispatchId?: string;
 }
 
 export function SalesView() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const {
     sales = [],
     orders = [],
     payments = [],
+    manualVatSales = [],
     customers,
     machines,
     hcbTypes,
@@ -87,6 +109,7 @@ export function SalesView() {
     recordCustomerAccountPayment,
     getCustomerStats,
     deleteSale,
+    deleteSalesBulk,
     getSalePaymentSummary,
   } = useData();
 
@@ -109,7 +132,7 @@ export function SalesView() {
   const [receiveCustId, setReceiveCustId] = useState<string>("");
   const [receiveAmount, setReceiveAmount] = useState<number | "">("");
   const [receiveDate, setReceiveDate] = useState<string>(todayISO());
-  const [receiveMethod, setReceiveMethod] = useState<"Cash" | "Transfer" | "">("");
+  const [receiveMethod, setReceiveMethod] = useState<PaymentMethod | "">("");
   const [receiveRecNo, setReceiveRecNo] = useState<string>("");
   const [receiveNote, setReceiveNote] = useState<string>("");
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -128,6 +151,10 @@ export function SalesView() {
   const [dateSortOrder, setDateSortOrder] = useState<DateSortOrder>("desc");
   const [activeInvoice, setActiveInvoice] = useState<DeliveryInvoiceData | null>(null);
   const [hoveredSaleKey, setHoveredSaleKey] = useState<string | null>(null);
+  const [selectedSaleKeys, setSelectedSaleKeys] = useState<string[]>([]);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [convertModalOpen, setConvertModalOpen] = useState(false);
+  const [convertTargets, setConvertTargets] = useState<DeliveryConversionTarget[]>([]);
 
   type SaleFormLineItem = {
     hcb_type_id: string;
@@ -150,9 +177,11 @@ export function SalesView() {
     machine_id: string;
     items: SaleFormLineItem[];
     with_vat: boolean;
+    has_tax_attachment: boolean;
+    with_wht: boolean;
     payment_status: "full" | "partial" | "unpaid" | "";
     paid_amount: number | "";
-    payment_method: "Cash" | "Transfer" | "";
+    payment_method: PaymentMethod | "";
     loading_status: "Loaded by Labour" | "Not Loaded by Labour";
     loaded_by: string;
     driver_name: string;
@@ -179,6 +208,8 @@ export function SalesView() {
         },
       ],
       with_vat: false,
+      has_tax_attachment: false,
+      with_wht: false,
       payment_status: "",
       paid_amount: "",
       payment_method: "",
@@ -251,12 +282,23 @@ export function SalesView() {
     return formData.items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
   }, [formData.items]);
 
-  const liveTotalPrice = useMemo(() => {
+  const liveGrossTotal = useMemo(() => {
     return formData.items.reduce(
       (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price) || 0),
       0
     );
   }, [formData.items]);
+
+  const liveTaxBreakdown = useMemo(() => {
+    return calculateSaleTaxBreakdown(liveGrossTotal, formData.with_vat, formData.with_wht);
+  }, [liveGrossTotal, formData.with_vat, formData.with_wht]);
+
+  const liveTotalPrice = liveTaxBreakdown.netTotal;
+
+  const suggestedFsNo = useMemo(
+    () => getNextFsNumber(sales, orders, manualVatSales),
+    [sales, orders, manualVatSales]
+  );
 
   const handleOpenAdd = () => {
     setEditingSaleId(null);
@@ -281,6 +323,8 @@ export function SalesView() {
         },
       ],
       with_vat: false,
+      has_tax_attachment: false,
+      with_wht: false,
       payment_status: "",
       paid_amount: "",
       payment_method: "",
@@ -298,6 +342,90 @@ export function SalesView() {
   };
 
   useShortcutNew(handleOpenAdd);
+
+  React.useEffect(() => {
+    const proforma = (location.state as { fromProforma?: ProformaInvoice } | null)?.fromProforma;
+    if (!proforma) return;
+
+    const matchedCust = customers.find(
+      (c) =>
+        (proforma.customer_id && c.id === proforma.customer_id) ||
+        normalizeEntityKey(c.name) === normalizeEntityKey(proforma.customer_name)
+    );
+    const defaultMach = machines[0]?.id || "";
+    const mappedItems: SaleFormLineItem[] = (proforma.items || []).slice(0, 4).map((it) => {
+      let resolvedTypeId = it.hcb_type_id || "";
+      if (!resolvedTypeId && it.description) {
+        const descLower = it.description.toLowerCase();
+        const byCode = hcbTypes.find((h) => descLower.includes(h.code.toLowerCase()));
+        if (byCode) resolvedTypeId = byCode.id;
+      }
+      const typeId = resolvedTypeId || hcbTypes[0]?.id || "";
+      const bestMach =
+        machines.find((m) => getHcbStock(m.id, typeId) > 0)?.id || defaultMach;
+      return {
+        hcb_type_id: typeId,
+        machine_id: bestMach,
+        quantity: Number(it.quantity) || "",
+        unit_price: Number(it.unit_price) || "",
+      };
+    });
+
+    const knownCodes = [
+      ...sales.map((s) => s.invoice_no),
+      ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+    ];
+
+    setEditingSaleId(null);
+    setEditingOldStockMap(null);
+    setEditingDispatchTarget(null);
+    setInvoiceManuallyEdited(false);
+    setFormError(null);
+    setDraftRecovered(false);
+    setFormData({
+      invoice_no: getNextCustomerInvoiceNumber(
+        knownCodes,
+        matchedCust?.name || proforma.customer_name,
+        3,
+        customers
+      ),
+      date: todayISO(),
+      customer_id: matchedCust?.id || proforma.customer_id || "",
+      customer_name: matchedCust?.name || proforma.customer_name || "",
+      customer_phone: matchedCust?.phone || proforma.customer_phone || "",
+      customer_tin: matchedCust?.tin || proforma.customer_tin || "",
+      machine_id: mappedItems[0]?.machine_id || defaultMach,
+      items:
+        mappedItems.length > 0
+          ? mappedItems
+          : [
+              {
+                hcb_type_id: hcbTypes[0]?.id || "",
+                machine_id: defaultMach,
+                quantity: "",
+                unit_price: "",
+              },
+            ],
+      with_vat: Boolean((proforma.total_vat_15 || 0) > 0),
+      has_tax_attachment: Boolean((proforma.total_vat_15 || 0) > 0),
+      fs_no: (proforma.total_vat_15 || 0) > 0 ? suggestedFsNo : "",
+      with_wht: false,
+      payment_status: "full",
+      paid_amount: "",
+      payment_method: "Cash",
+      loading_status: "Not Loaded by Labour",
+      loaded_by: "",
+      driver_name: matchedCust?.driver_name || "",
+      truck_plate: matchedCust?.truck_plate || "",
+      dispatcher_name: "Rozi",
+      delivery_location: proforma.delivery_location || matchedCust?.address || "",
+      notes: [`Converted from Proforma ${proforma.proforma_no}`, proforma.notes || ""]
+        .filter(Boolean)
+        .join(" — "),
+    });
+    setAddModalOpen(true);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.state, location.pathname, customers, hcbTypes, machines, sales, orders, getHcbStock, suggestedFsNo, navigate]);
 
   const handleOpenEdit = (item: UnifiedSaleItem) => {
     const linkedOrder = item.rawOrder;
@@ -392,10 +520,12 @@ export function SalesView() {
       machine_id: defaultMach,
       items: initialItems,
       with_vat: Boolean(item.withVat),
+      has_tax_attachment: Boolean(item.withVat && item.hasTaxAttachment),
+      with_wht: Boolean(item.withVat && item.withWht),
       payment_status: mappedPayStatus,
       paid_amount: item.paidAmount,
       payment_method:
-        (existingPayment?.method as "Cash" | "Transfer") ||
+        (existingPayment?.method as PaymentMethod) ||
         linkedDispatch?.payment_method ||
         "Cash",
       loading_status: item.loadingStatus || "Not Loaded by Labour",
@@ -417,12 +547,20 @@ export function SalesView() {
     [customers, sales, orders]
   );
 
+  const allKnownSaleCodes = useMemo(
+    () => [
+      ...sales.map((s) => s.invoice_no),
+      ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+    ],
+    [sales, orders]
+  );
+
   const applyCustomerSuggestion = (suggestion: SavedCustomerSuggestion) => {
     setFormData((prev) => ({
       ...prev,
       invoice_no:
         !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
-          ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), suggestion.name, 3)
+          ? getNextCustomerInvoiceNumber(allKnownSaleCodes, suggestion.name, 3, customers)
           : prev.invoice_no,
       customer_id: suggestion.customerId || "new",
       customer_name: suggestion.name,
@@ -458,7 +596,7 @@ export function SalesView() {
         ...prev,
         invoice_no:
           !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
-            ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), found.name, 3)
+            ? getNextCustomerInvoiceNumber(allKnownSaleCodes, found.name, 3, customers)
             : prev.invoice_no,
         customer_id: found.id,
         customer_name: found.name,
@@ -567,7 +705,8 @@ export function SalesView() {
     }));
     const primaryMachineId = resolvedItems[0]?.machine_id || fallbackMachineId;
     const resolvedPaymentStatus = formData.payment_status;
-    const resolvedPaymentMethod = (formData.payment_method || "Cash") as "Cash" | "Transfer";
+    const resolvedPaymentMethod = (formData.payment_method || "Cash") as PaymentMethod;
+    const effectiveWithWht = Boolean(formData.with_vat && formData.with_wht && liveTaxBreakdown.whtAmount > 0);
 
     const qty = liveTotalQty;
     const totalAmount = liveTotalPrice;
@@ -575,7 +714,7 @@ export function SalesView() {
       resolvedItems.length === 1
         ? resolvedItems[0].unit_price
         : qty > 0
-        ? Math.round((totalAmount / qty) * 100) / 100
+        ? Math.round((liveGrossTotal / qty) * 100) / 100
         : resolvedItems[0].unit_price;
 
     const actualPaid =
@@ -613,11 +752,12 @@ export function SalesView() {
         getNextCustomerInvoiceNumber(
           sales.map((s) => s.invoice_no),
           formData.customer_name,
-          3
+          3,
+          customers
         );
 
       return {
-        invoiceNo: resolvedInvoiceNo || getCustomerInvoicePrefix(formData.customer_name),
+        invoiceNo: resolvedInvoiceNo || getCustomerInvoicePrefix(formData.customer_name, customers),
         fsNo: formData.fs_no.trim() || undefined,
         orderNumber: orderMeta?.orderNumber,
         tripNumber: orderMeta?.tripNumber,
@@ -632,6 +772,10 @@ export function SalesView() {
         quantity: qty,
         unitPrice: avgUnitPrice,
         totalPrice: totalAmount,
+        grossTotal: liveTaxBreakdown.grossTotal,
+        withVat: Boolean(formData.with_vat),
+        withWht: effectiveWithWht,
+        whtAmount: liveTaxBreakdown.whtAmount,
         items: resolvedItems.map((r) => {
           const rHcb = hcbTypes.find((t) => t.id === r.hcb_type_id);
           const rMach = machines.find((m) => m.id === (r.machine_id || formData.machine_id));
@@ -660,7 +804,8 @@ export function SalesView() {
       getNextCustomerInvoiceNumber(
         sales.map((s) => s.invoice_no),
         formData.customer_name,
-        3
+        3,
+        customers
       );
 
     if (editingDispatchTarget) {
@@ -679,6 +824,8 @@ export function SalesView() {
         })),
         unit_price: avgUnitPrice,
         with_vat: Boolean(formData.with_vat),
+        has_tax_attachment: formData.with_vat ? Boolean(formData.has_tax_attachment) : undefined,
+        with_wht: effectiveWithWht,
         sale_invoice_no: submitInvoiceNo,
         fs_no: formData.fs_no.trim(),
         loading_status: formData.loading_status,
@@ -727,6 +874,9 @@ export function SalesView() {
           unit_price: avgUnitPrice,
           items: resolvedItems,
           with_vat: Boolean(formData.with_vat),
+          has_tax_attachment: formData.with_vat ? Boolean(formData.has_tax_attachment) : undefined,
+          with_wht: effectiveWithWht,
+          wht_amount: liveTaxBreakdown.whtAmount,
           loading_status: formData.loading_status,
           loaded_by: formData.loading_status === "Loaded by Labour" ? (formData.loaded_by.trim() || undefined) : undefined,
           driver_name: formData.driver_name.trim() || undefined,
@@ -766,6 +916,9 @@ export function SalesView() {
         unit_price: avgUnitPrice,
         items: resolvedItems,
         with_vat: Boolean(formData.with_vat),
+        has_tax_attachment: formData.with_vat ? Boolean(formData.has_tax_attachment) : undefined,
+        with_wht: effectiveWithWht,
+        wht_amount: liveTaxBreakdown.whtAmount,
         loading_status: formData.loading_status,
         loaded_by: formData.loading_status === "Loaded by Labour" ? (formData.loaded_by.trim() || undefined) : undefined,
         driver_name: formData.driver_name.trim() || undefined,
@@ -844,6 +997,21 @@ export function SalesView() {
   const unifiedSales = useMemo<UnifiedSaleItem[]>(() => {
     const safeSales = Array.isArray(sales) ? sales.filter(Boolean) : [];
     const safeOrders = Array.isArray(orders) ? orders.filter(Boolean) : [];
+    const safePayments = Array.isArray(payments) ? payments.filter(Boolean) : [];
+
+    const paymentsBySale = new Map<string, PaymentMethod[]>();
+    for (let i = 0; i < safePayments.length; i++) {
+      const p = safePayments[i];
+      if (!p.sale_id || (Number(p.amount) || 0) <= 0) continue;
+      const m = p.method;
+      if (!m || !String(m).trim()) continue;
+      const list = paymentsBySale.get(p.sale_id);
+      if (list) {
+        if (!list.includes(m)) list.push(m);
+      } else {
+        paymentsBySale.set(p.sale_id, [m]);
+      }
+    }
 
     // 1. Direct Sales and Dispatches recorded in sales array
     const directItems: UnifiedSaleItem[] = safeSales.map((s) => {
@@ -896,10 +1064,21 @@ export function SalesView() {
           (s.customer_name && normalizeEntityKey(c.name) === normalizeEntityKey(s.customer_name))
       );
 
+      const recordedMethods = paymentsBySale.get(s.id) || [];
+      const resolvedMethods: PaymentMethod[] =
+        recordedMethods.length > 0
+          ? recordedMethods
+          : summary.paid > 0 && linkedDispatch?.payment_method
+          ? [linkedDispatch.payment_method]
+          : [];
+      const paymentMethodLabel = resolvedMethods.length > 0 ? resolvedMethods.join(" + ") : undefined;
+
       return {
         id: s.id,
         sourceType: isOrderDispatch ? "order_dispatch" : "direct",
-        referenceNo: String(s.invoice_no || "INV"),
+        referenceNo:
+          toGdnDocumentNumber(s.invoice_no) ||
+          getCustomerInvoicePrefix(matchedCust?.name || s.customer_name, customers),
         fsNo: s.fs_no || linkedDispatch?.fs_no || undefined,
         orderNumber: linkedOrder?.order_number,
         tripNumber: linkedDispatch?.trip_number,
@@ -920,6 +1099,8 @@ export function SalesView() {
         paidAmount: summary.paid,
         balance: summary.balance,
         paymentStatus: summary.status.toLowerCase() as "paid" | "partial" | "unpaid",
+        paymentMethods: resolvedMethods,
+        paymentMethodLabel,
         loadingStatus: s.loading_status,
         deliveryLocation: s.delivery_location || linkedOrder?.delivery_location,
         truckPlate: s.truck_plate || linkedDispatch?.truck_plate,
@@ -927,6 +1108,31 @@ export function SalesView() {
         dispatcherName: s.dispatcher_name || linkedDispatch?.dispatcher_name || "Rozi",
         notes: s.notes,
         withVat: Boolean(s.with_vat ?? linkedDispatch?.with_vat ?? linkedOrder?.with_vat),
+        hasTaxAttachment: Boolean(
+          (s.with_vat ?? linkedDispatch?.with_vat ?? linkedOrder?.with_vat) &&
+            (s.has_tax_attachment ?? linkedDispatch?.has_tax_attachment ?? linkedOrder?.has_tax_attachment) !== false
+        ),
+        withWht: Boolean(
+          (s.with_vat ?? linkedDispatch?.with_vat ?? linkedOrder?.with_vat) &&
+            (s.with_wht ?? linkedDispatch?.with_wht ?? linkedOrder?.with_wht)
+        ),
+        whtAmount: getSaleWhtAmount({
+          total_price: s.total_price,
+          with_vat: Boolean(s.with_vat ?? linkedDispatch?.with_vat ?? linkedOrder?.with_vat),
+          with_wht: Boolean(s.with_wht ?? linkedDispatch?.with_wht ?? linkedOrder?.with_wht),
+          wht_amount: s.wht_amount,
+        }),
+        grossTotal:
+          (Number(s.total_price) || 0) +
+          getSaleWhtAmount({
+            total_price: s.total_price,
+            with_vat: Boolean(s.with_vat ?? linkedDispatch?.with_vat ?? linkedOrder?.with_vat),
+            with_wht: Boolean(s.with_wht ?? linkedDispatch?.with_wht ?? linkedOrder?.with_wht),
+            wht_amount: s.wht_amount,
+            tax_batch_id: s.tax_batch_id,
+          }),
+        taxInvoiceDate: s.tax_invoice_date,
+        taxBatchId: s.tax_batch_id,
         rawSale: s,
         rawOrder: linkedOrder,
         rawDispatchId: linkedDispatch?.id,
@@ -951,12 +1157,16 @@ export function SalesView() {
         if (!alreadyInSales) {
           const dispLines = normalizeDispatchLineItems(d, o);
           const tripQty = dispLines.reduce((sum, li) => sum + li.quantity, 0) || Number(d.quantity) || 0;
-          const tripTotal = dispLines.reduce((sum, li) => sum + li.quantity * li.unit_price, 0);
+          const tripGrossTotal = dispLines.reduce((sum, li) => sum + li.quantity * li.unit_price, 0);
+          const dispWithVat = Boolean(d.with_vat ?? o.with_vat);
+          const dispWithWht = Boolean(dispWithVat && (d.with_wht ?? o.with_wht));
+          const tripBreakdown = calculateSaleTaxBreakdown(tripGrossTotal, dispWithVat, dispWithWht);
+          const tripTotal = tripBreakdown.netTotal;
           const unitPrice =
             dispLines.length === 1
               ? dispLines[0].unit_price
               : tripQty > 0
-              ? Math.round((tripTotal / tripQty) * 100) / 100
+              ? Math.round((tripGrossTotal / tripQty) * 100) / 100
               : Number(d.unit_price || o.unit_price) || 34;
           const paid = Number(d.paid_amount) || 0;
           const bal = Math.max(0, tripTotal - paid);
@@ -969,7 +1179,9 @@ export function SalesView() {
           standaloneDispatches.push({
             id: d.id,
             sourceType: "order_dispatch",
-            referenceNo: String(d.sale_invoice_no || `DSP-${d.trip_number || 1}`),
+            referenceNo:
+              toGdnDocumentNumber(d.sale_invoice_no) ||
+              `${getCustomerInvoicePrefix(matchedCust?.name || o.customer_name, customers)}-${String(d.trip_number || 1).padStart(3, "0")}`,
             fsNo: d.fs_no || undefined,
             orderNumber: o.order_number,
             tripNumber: d.trip_number,
@@ -995,13 +1207,21 @@ export function SalesView() {
             paidAmount: paid,
             balance: bal,
             paymentStatus: bal <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
+            paymentMethods: paid > 0 && d.payment_method ? [d.payment_method] : [],
+            paymentMethodLabel: paid > 0 && d.payment_method ? d.payment_method : undefined,
             loadingStatus: d.loading_status,
             deliveryLocation: d.delivery_location || o.delivery_location,
             truckPlate: d.truck_plate,
             driverName: d.driver_name,
             dispatcherName: d.dispatcher_name || "Rozi",
             notes: d.notes,
-            withVat: Boolean(d.with_vat ?? o.with_vat),
+            withVat: dispWithVat,
+            hasTaxAttachment: Boolean(dispWithVat && (d.has_tax_attachment ?? o.has_tax_attachment) !== false),
+            withWht: dispWithWht,
+            whtAmount: tripBreakdown.whtAmount,
+            grossTotal: tripBreakdown.grossTotal,
+            taxInvoiceDate: d.tax_invoice_date,
+            taxBatchId: d.tax_batch_id,
             rawOrder: o,
             rawDispatchId: d.id,
           });
@@ -1013,7 +1233,7 @@ export function SalesView() {
     return [...directItems, ...standaloneDispatches].sort((a, b) =>
       compareByDate(a.date, b.date, "desc", a.createdAt, b.createdAt)
     );
-  }, [sales, orders, customers, getSalePaymentSummary]);
+  }, [sales, orders, payments, customers, getSalePaymentSummary]);
 
   const itemMatchesMachine = (item: UnifiedSaleItem, mId: string) => {
     const rows =
@@ -1034,7 +1254,13 @@ export function SalesView() {
         if (typeFilter !== "all" && item.sourceType !== typeFilter) return false;
         if (machineFilter !== "all" && !itemMatchesMachine(item, machineFilter)) return false;
         if (hcbTypeFilter !== "all" && !itemMatchesHcbType(item, hcbTypeFilter)) return false;
-        if (statusFilter !== "all" && item.paymentStatus !== statusFilter) return false;
+        if (statusFilter === "cash") {
+          if (!item.paymentMethods.some((m) => isCashPaymentMethod(m))) return false;
+        } else if (statusFilter === "transfer") {
+          if (!item.paymentMethods.some((m) => isBankPaymentMethod(m))) return false;
+        } else if (statusFilter !== "all" && item.paymentStatus !== statusFilter) {
+          return false;
+        }
         if (vatFilter === "with_vat" && !item.withVat) return false;
         if (vatFilter === "without_vat" && item.withVat) return false;
 
@@ -1048,6 +1274,7 @@ export function SalesView() {
           const matchDate = String(item.date || "").toLowerCase().includes(q);
           const matchDriver = String(item.driverName || "").toLowerCase().includes(q);
           const matchPlate = String(item.truckPlate || "").toLowerCase().includes(q);
+          const matchMethod = String(item.paymentMethodLabel || "").toLowerCase().includes(q);
           const matchBlockType =
             (item.items && item.items.length > 0
               ? item.items
@@ -1059,7 +1286,7 @@ export function SalesView() {
                 String(t?.name || "").toLowerCase().includes(q)
               );
             });
-          if (!matchRef && !matchFs && !matchOrder && !matchCust && !matchPhone && !matchDate && !matchDriver && !matchPlate && !matchBlockType) {
+          if (!matchRef && !matchFs && !matchOrder && !matchCust && !matchPhone && !matchDate && !matchDriver && !matchPlate && !matchMethod && !matchBlockType) {
             return false;
           }
         }
@@ -1070,13 +1297,91 @@ export function SalesView() {
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 12;
+  const pageSize = 50;
   const totalPages = Math.ceil(filtered.length / pageSize) || 1;
   const safePage = Math.min(currentPage, totalPages);
   const paginatedItems = useMemo(() => {
     const start = (safePage - 1) * pageSize;
     return filtered.slice(start, start + pageSize);
   }, [filtered, safePage]);
+
+  const toSelectionTarget = (item: UnifiedSaleItem): DeliveryConversionTarget | null => {
+    if (item.rawSale) {
+      return {
+        key: `sale:${item.rawSale.id}`,
+        saleId: item.rawSale.id,
+        orderId: item.rawOrder?.id,
+        dispatchId: item.rawDispatchId,
+      };
+    }
+    if (item.rawOrder && item.rawDispatchId) {
+      return {
+        key: `disp:${item.rawOrder.id}:${item.rawDispatchId}`,
+        orderId: item.rawOrder.id,
+        dispatchId: item.rawDispatchId,
+      };
+    }
+    return null;
+  };
+
+  const toTaxConversionTarget = (item: UnifiedSaleItem): DeliveryConversionTarget | null => {
+    if (!item.withVat) return null;
+    if (item.quantity <= 0 && item.totalPrice <= 0) return null;
+    return toSelectionTarget(item);
+  };
+
+  const selectedKeySet = useMemo(() => new Set(selectedSaleKeys), [selectedSaleKeys]);
+
+  const pageSelectableKeys = useMemo(
+    () =>
+      paginatedItems
+        .map((it) => toSelectionTarget(it)?.key)
+        .filter((k): k is string => Boolean(k)),
+    [paginatedItems]
+  );
+
+  const allPageSelected =
+    pageSelectableKeys.length > 0 && pageSelectableKeys.every((k) => selectedKeySet.has(k));
+
+  const selectedDeleteTargets = useMemo(
+    () =>
+      unifiedSales
+        .map((it) => toSelectionTarget(it))
+        .filter((t): t is DeliveryConversionTarget => Boolean(t && selectedKeySet.has(t.key))),
+    [unifiedSales, selectedKeySet]
+  );
+
+  const selectedTaxTargets = useMemo(
+    () =>
+      unifiedSales
+        .map((it) => toTaxConversionTarget(it))
+        .filter((t): t is DeliveryConversionTarget => Boolean(t && selectedKeySet.has(t.key))),
+    [unifiedSales, selectedKeySet]
+  );
+
+  const toggleSelectSaleKey = (key: string) => {
+    setSelectedSaleKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleSelectPageAll = () => {
+    if (allPageSelected) {
+      const pageSet = new Set(pageSelectableKeys);
+      setSelectedSaleKeys((prev) => prev.filter((k) => !pageSet.has(k)));
+    } else {
+      setSelectedSaleKeys((prev) => Array.from(new Set([...prev, ...pageSelectableKeys])));
+    }
+  };
+
+  const openBulkConvertModal = (overrideTargets?: DeliveryConversionTarget[]) => {
+    if (overrideTargets && overrideTargets.length > 0) {
+      setConvertTargets(overrideTargets);
+    } else {
+      setConvertTargets(selectedTaxTargets);
+    }
+    setConvertModalOpen(true);
+  };
 
   // Weekly totals map keyed by Sunday ISO date (Sunday – Saturday)
   const weeklyStatsMap = useMemo(() => {
@@ -1153,6 +1458,8 @@ export function SalesView() {
       paid: sumItems(unifiedSales.filter((i) => i.paymentStatus === "paid")),
       partial: sumItems(unifiedSales.filter((i) => i.paymentStatus === "partial")),
       unpaid: sumItems(unifiedSales.filter((i) => i.paymentStatus === "unpaid")),
+      cash: sumItems(unifiedSales.filter((i) => i.paymentMethods.some((m) => isCashPaymentMethod(m)))),
+      transfer: sumItems(unifiedSales.filter((i) => i.paymentMethods.some((m) => isBankPaymentMethod(m)))),
       byMachine,
       byHcbType,
     };
@@ -1172,7 +1479,18 @@ export function SalesView() {
     const totalCollected = filtered.reduce((acc, i) => acc + i.paidAmount, 0);
     const totalOutstanding = filtered.reduce((acc, i) => acc + i.balance, 0);
     const withVatTotal = filtered.reduce((acc, i) => acc + (i.withVat ? i.totalPrice : 0), 0);
-    const vatAmount = filtered.reduce((acc, i) => acc + (i.withVat ? (i.totalPrice * 15) / 115 : 0), 0);
+    const vatAmount = filtered.reduce(
+      (acc, i) =>
+        acc +
+        getSaleVatAmount({
+          total_price: i.totalPrice,
+          with_vat: i.withVat,
+          with_wht: i.withWht,
+          wht_amount: i.whtAmount,
+        }),
+      0
+    );
+    const whtTotal = filtered.reduce((acc, i) => acc + (i.whtAmount || 0), 0);
 
     const typeMap: Record<string, { hcbTypeId: string; code: string; name: string; quantity: number; revenue: number }> = {};
     filtered.forEach((item) => {
@@ -1211,6 +1529,7 @@ export function SalesView() {
       totalBlocksSold,
       withVatTotal,
       vatAmount,
+      whtTotal,
       blocksByType,
     };
   }, [filtered, hcbTypes, hcbTypeFilter]);
@@ -1222,6 +1541,15 @@ export function SalesView() {
         subtitle="Manage direct block sales and customer order invoices"
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {vatFilter === "with_vat" && (
+              <Button
+                variant="outline"
+                onClick={() => openBulkConvertModal()}
+                className="whitespace-nowrap border-emerald-600/40 text-emerald-800 hover:bg-emerald-50"
+              >
+                Bulk Tax Changer (Inc-VAT)
+              </Button>
+            )}
             <Link
               to="/proforma"
               className="inline-flex items-center px-3 py-1.5 rounded border border-border bg-white hover:bg-slate-100 text-xs font-bold text-foreground transition"
@@ -1472,6 +1800,12 @@ export function SalesView() {
                 <option value="unpaid">
                   Unpaid ({filterTotals.unpaid.count} · {formatCurrency(filterTotals.unpaid.total)})
                 </option>
+                <option value="cash">
+                  Cash ({filterTotals.cash.count} · {formatCurrency(filterTotals.cash.total)})
+                </option>
+                <option value="transfer">
+                  Transfer ({filterTotals.transfer.count} · {formatCurrency(filterTotals.transfer.total)})
+                </option>
               </select>
             </div>
 
@@ -1541,6 +1875,11 @@ export function SalesView() {
                 VAT Included Sum: <strong className="font-mono">{formatCurrency(summaryMetrics.withVatTotal)}</strong>
               </span>
             )}
+            {summaryMetrics.whtTotal > 0 && (
+              <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                3% WHT Deducted: <strong className="font-mono">-{formatCurrency(summaryMetrics.whtTotal)}</strong>
+              </span>
+            )}
           </div>
           {isFiltered && (
             <button
@@ -1562,6 +1901,49 @@ export function SalesView() {
         </div>
       </div>
 
+      {/* Bulk Selection Action Bar (Bulk Delete & VAT-only Bulk Tax Changer) */}
+      {selectedSaleKeys.length > 0 && (
+        <div className="fiseha-card p-3 border-slate-900 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="px-2 py-0.5 rounded bg-white text-slate-950 font-black tabular-nums">
+              {selectedDeleteTargets.length} selected
+            </span>
+            <span className="font-semibold">
+              {vatFilter === "with_vat" && selectedTaxTargets.length > 0
+                ? "Bulk delete selected invoices or attach Inc-VAT invoices to the Tax Ledger."
+                : "Bulk delete selected sales invoices & restore stock."}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedSaleKeys([])}
+              className="px-2.5 py-1 rounded border border-white/30 text-xs font-bold text-white hover:bg-white/10 cursor-pointer"
+            >
+              Clear
+            </button>
+            {selectedDeleteTargets.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(true)}
+                className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer"
+              >
+                Bulk Delete Selected ({selectedDeleteTargets.length})
+              </button>
+            )}
+            {vatFilter === "with_vat" && selectedTaxTargets.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openBulkConvertModal(selectedTaxTargets)}
+                className="px-3 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                Bulk Tax Changer ({selectedTaxTargets.length})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Sales & Orders List */}
       {filtered.length === 0 ? (
         <EmptyState
@@ -1578,20 +1960,29 @@ export function SalesView() {
           {/* Desktop Table */}
           <div className="fiseha-card hidden overflow-hidden lg:block">
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+              <table className="w-full text-xs">
                 <thead>
-                  <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-xs uppercase text-muted-foreground font-semibold">
-                    <th className="px-3 py-2.5 text-left">Invoice / Order #</th>
-                    <th className="px-3 py-2.5 text-left">Date</th>
-                    <th className="px-3 py-2.5 text-left">Customer</th>
-                    <th className="px-3 py-2.5 text-left">Block Type</th>
-                    <th className="px-3 py-2.5 text-right">Qty</th>
-                    <th className="px-3 py-2.5 text-right">Unit Price</th>
-                    <th className="px-3 py-2.5 text-right font-bold text-foreground">Total</th>
-                    <th className="px-3 py-2.5 text-right text-foreground">Paid</th>
-                    <th className="px-3 py-2.5 text-right text-foreground">Balance</th>
-                    <th className="px-3 py-2.5 text-center">Status</th>
-                    <th className="px-3 py-2.5 text-right">Actions</th>
+                  <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-[11px] uppercase text-muted-foreground font-semibold">
+                    <th className="px-2 py-2.5 text-center w-8">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all sales on page"
+                        checked={allPageSelected}
+                        onChange={toggleSelectPageAll}
+                        className="w-3.5 h-3.5 rounded accent-slate-900 cursor-pointer"
+                      />
+                    </th>
+                    <th className="px-2 py-2.5 text-left">Invoice / Order #</th>
+                    <th className="px-2 py-2.5 text-left">Date</th>
+                    <th className="px-2 py-2.5 text-left">Customer</th>
+                    <th className="px-2 py-2.5 text-left">Block Type</th>
+                    <th className="px-2 py-2.5 text-right">Qty</th>
+                    <th className="px-2 py-2.5 text-right">Unit Price</th>
+                    <th className="px-2 py-2.5 text-right font-bold text-foreground">Total</th>
+                    <th className="px-2 py-2.5 text-right text-foreground">Paid</th>
+                    <th className="px-2 py-2.5 text-right text-foreground">Balance</th>
+                    <th className="px-2 py-2.5 text-center">Status / Method</th>
+                    <th className="px-2 py-2.5 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
@@ -1641,6 +2032,10 @@ export function SalesView() {
                         quantity: item.quantity,
                         unitPrice: item.unitPrice,
                         totalPrice: item.totalPrice,
+                        grossTotal: item.grossTotal,
+                        withVat: item.withVat,
+                        withWht: item.withWht,
+                        whtAmount: item.whtAmount,
                         items: itemRows.map((r) => {
                           const rHcb = hcbTypes.find((t) => t.id === r.hcb_type_id);
                           const rMach = machines.find((m) => m.id === (r.machine_id || item.machineId));
@@ -1674,7 +2069,7 @@ export function SalesView() {
                               itemIdx > 0 ? "border-t-2 border-slate-900 dark:border-slate-300" : ""
                             }`}
                           >
-                            <td colSpan={11} className="px-3 py-1.5 text-xs">
+                            <td colSpan={12} className="px-3 py-1.5 text-xs">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-wide">
                                   Week: {week.weekLabel}
@@ -1709,34 +2104,74 @@ export function SalesView() {
                                 isRowHovered ? "bg-slate-100/70 dark:bg-slate-800/60" : ""
                               }`}
                             >
-                              {isFirstSubRow && (
+                              {isFirstSubRow && (() => {
+                                const selectTarget = toSelectionTarget(item);
+                                const isChecked = Boolean(selectTarget && selectedKeySet.has(selectTarget.key));
+                                return (
                                 <>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 font-black text-slate-950 dark:text-slate-100 whitespace-nowrap ${
+                                    className={`px-2 py-2.5 text-center ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
-                                    <span className="text-sm sm:text-base font-black font-mono tracking-tight">
-                                      {item.referenceNo}
-                                    </span>
-                                    {item.sourceType === "order_dispatch" ? (
-                                      <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900">
-                                        {item.orderNumber ? `Dispatch (${item.orderNumber})` : "Dispatch"}
-                                      </span>
-                                    ) : (
-                                      <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                                        Direct
-                                      </span>
+                                    {selectTarget && (
+                                      <input
+                                        type="checkbox"
+                                        aria-label={`Select ${item.referenceNo}`}
+                                        checked={isChecked}
+                                        onChange={() => toggleSelectSaleKey(selectTarget.key)}
+                                        className="w-3.5 h-3.5 rounded accent-slate-900 cursor-pointer"
+                                      />
                                     )}
-                                    {item.withVat && (
-                                      <span className="ml-1 px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
-                                        VAT Incl.
+                                  </td>
+                                  <td
+                                    rowSpan={rowSpanCount}
+                                    className={`px-2 py-2.5 font-black text-slate-950 dark:text-slate-100 max-w-[140px] ${
+                                      isMultiItem ? "align-top" : ""
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      <span className="text-xs sm:text-sm font-black font-mono tracking-tight">
+                                        {item.referenceNo}
                                       </span>
+                                      {item.sourceType === "order_dispatch" ? (
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900">
+                                          {item.orderNumber ? `Dispatch (${item.orderNumber})` : "Dispatch"}
+                                        </span>
+                                      ) : (
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                                          Direct
+                                        </span>
+                                      )}
+                                    </div>
+                                    {(item.withVat || (item.withWht && item.whtAmount > 0)) && (
+                                      <div className="flex flex-wrap items-center gap-1 mt-1">
+                                        {item.withVat && (
+                                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
+                                            VAT Incl.
+                                          </span>
+                                        )}
+                                        {item.withVat && !item.hasTaxAttachment && (
+                                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                                            No Attachment
+                                          </span>
+                                        )}
+                                        {item.withWht && item.whtAmount > 0 && (
+                                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/30">
+                                            -3% WHT
+                                          </span>
+                                        )}
+                                      </div>
                                     )}
                                     {item.fsNo?.trim() && (
                                       <span className="block mt-1 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-300">
-                                        FS No #: {item.fsNo.trim()}
+                                        FS #: {item.fsNo.trim()}
+                                      </span>
+                                    )}
+                                    {item.taxInvoiceDate && item.taxInvoiceDate !== item.date && (
+                                      <span className="block mt-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                        Tax: {formatShortDateWithDay(item.taxInvoiceDate)}
                                       </span>
                                     )}
                                     {isMultiItem && (
@@ -1747,11 +2182,12 @@ export function SalesView() {
                                   </td>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 whitespace-nowrap text-xs text-muted-foreground ${
+                                    title={formatDateWithDay(item.date)}
+                                    className={`px-2 py-2.5 whitespace-nowrap text-xs text-muted-foreground ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
-                                    <div>{formatDateWithDay(item.date)}</div>
+                                    <div className="font-medium text-foreground">{formatShortDateWithDay(item.date)}</div>
                                     {formatTime(item.createdAt) && (
                                       <span className="block text-[10px] font-mono text-muted-foreground/80">
                                         {formatTime(item.createdAt)}
@@ -1760,20 +2196,21 @@ export function SalesView() {
                                   </td>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 font-semibold text-foreground whitespace-nowrap ${
+                                    className={`px-2 py-2.5 font-semibold text-foreground max-w-[140px] whitespace-normal break-words leading-snug ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
-                                    {item.customerName}
+                                    <div>{item.customerName}</div>
                                     {item.customerPhone && (
-                                      <span className="block text-[10px] text-muted-foreground">{item.customerPhone}</span>
+                                      <span className="block text-[10px] font-normal text-muted-foreground whitespace-nowrap">{item.customerPhone}</span>
                                     )}
                                   </td>
                                 </>
-                              )}
+                                );
+                              })()}
 
                               {/* Per-Type Block Type */}
-                              <td className={`px-3 py-2.5 whitespace-nowrap ${subRowBorderClass}`}>
+                              <td className={`px-2 py-2.5 max-w-[135px] whitespace-normal leading-snug ${subRowBorderClass}`}>
                                 {(() => {
                                   const rowMach =
                                     machines.find((m) => m.id === (rowItem.machine_id || item.machineId)) || machine;
@@ -1798,7 +2235,7 @@ export function SalesView() {
                                       </span>
                                     )}
                                     {(item.driverName || item.truckPlate) && (
-                                      <span className="block text-[10px] text-muted-foreground mt-0.5">
+                                      <span className="block text-[10px] text-muted-foreground mt-0.5 break-words">
                                         {[item.driverName, item.truckPlate].filter(Boolean).join(" · ")}
                                       </span>
                                     )}
@@ -1807,7 +2244,7 @@ export function SalesView() {
                               </td>
 
                               {/* Per-Type Qty */}
-                              <td className={`px-3 py-2.5 text-right tabular-nums ${subRowBorderClass}`}>
+                              <td className={`px-2 py-2.5 text-right tabular-nums whitespace-nowrap ${subRowBorderClass}`}>
                                 <div className="font-bold text-foreground">{formatNumber(rowQty)}</div>
                                 {(() => {
                                   const orderItemForRow = item.rawOrder?.items?.find(
@@ -1825,14 +2262,14 @@ export function SalesView() {
                                   if (rowRem !== undefined && rowRem > 0) {
                                     return (
                                       <span className="block text-[10px] text-muted-foreground font-normal">
-                                        {formatNumber(rowRem)} remaining
+                                        {formatNumber(rowRem)} rem.
                                       </span>
                                     );
                                   }
                                   if (rowRem === 0) {
                                     return (
                                       <span className="block text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                                        0 remaining (done)
+                                        0 rem. (done)
                                       </span>
                                     );
                                   }
@@ -1841,20 +2278,38 @@ export function SalesView() {
                               </td>
 
                               {/* Per-Type Unit Price */}
-                              <td className={`px-3 py-2.5 text-right tabular-nums text-muted-foreground ${subRowBorderClass}`}>
+                              <td className={`px-2 py-2.5 text-right tabular-nums whitespace-nowrap text-muted-foreground ${subRowBorderClass}`}>
                                 {formatCurrency(rowPrice)}
                               </td>
 
                               {/* Per-Type Line Total */}
-                              <td className={`px-3 py-2.5 text-right tabular-nums font-black text-foreground ${subRowBorderClass}`}>
-                                {formatCurrency(rowTotal)}
+                              <td className={`px-2 py-2.5 text-right tabular-nums whitespace-nowrap font-black text-foreground ${subRowBorderClass}`}>
+                                {!isMultiItem ? (
+                                  <>
+                                    <div>{formatCurrency(item.totalPrice)}</div>
+                                    {item.withWht && item.whtAmount > 0 && (
+                                      <span className="block text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                                        Gross {formatCurrency(item.grossTotal)} − {formatCurrency(item.whtAmount)}
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <>
+                                    <div>{formatCurrency(rowTotal)}</div>
+                                    {isFirstSubRow && item.withWht && item.whtAmount > 0 && (
+                                      <span className="block text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                                        Net {formatCurrency(item.totalPrice)} (−{formatCurrency(item.whtAmount)})
+                                      </span>
+                                    )}
+                                  </>
+                                )}
                               </td>
 
                               {isFirstSubRow && (
                                 <>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 text-right tabular-nums font-bold text-foreground ${
+                                    className={`px-2 py-2.5 text-right tabular-nums whitespace-nowrap font-bold text-foreground ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
@@ -1862,7 +2317,7 @@ export function SalesView() {
                                   </td>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 text-right tabular-nums font-bold text-foreground ${
+                                    className={`px-2 py-2.5 text-right tabular-nums whitespace-nowrap font-bold text-foreground ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
@@ -1870,37 +2325,57 @@ export function SalesView() {
                                   </td>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 text-center whitespace-nowrap ${
+                                    className={`px-2 py-2.5 text-center ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
-                                    <span
-                                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                        item.paymentStatus === "paid"
-                                          ? "bg-slate-100 text-slate-900 border-slate-300 dark:bg-slate-800 dark:text-slate-100"
+                                    <div className="inline-flex flex-col items-center gap-1">
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                          item.paymentStatus === "paid"
+                                            ? "bg-slate-100 text-slate-900 border-slate-300 dark:bg-slate-800 dark:text-slate-100"
+                                            : item.paymentStatus === "partial"
+                                            ? "bg-slate-200 text-slate-900 border-slate-400 dark:bg-slate-800 dark:text-slate-300"
+                                            : "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                                        }`}
+                                      >
+                                        {item.paymentStatus === "paid"
+                                          ? "Paid"
                                           : item.paymentStatus === "partial"
-                                          ? "bg-slate-200 text-slate-900 border-slate-400 dark:bg-slate-800 dark:text-slate-300"
-                                          : "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                                      }`}
-                                    >
-                                      {item.paymentStatus === "paid"
-                                        ? "Paid"
-                                        : item.paymentStatus === "partial"
-                                        ? "Partial"
-                                        : "Unpaid"}
-                                    </span>
+                                          ? "Partial"
+                                          : "Unpaid"}
+                                      </span>
+                                      {item.paymentMethodLabel && (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold border border-slate-300 bg-slate-50 text-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 max-w-[110px] whitespace-normal leading-tight text-center">
+                                          {item.paymentMethodLabel}
+                                        </span>
+                                      )}
+                                    </div>
                                   </td>
                                   <td
                                     rowSpan={rowSpanCount}
-                                    className={`px-3 py-3 text-right whitespace-nowrap ${
+                                    className={`px-2 py-2.5 text-right whitespace-nowrap ${
                                       isMultiItem ? "align-top" : ""
                                     }`}
                                   >
-                                    <div className="flex items-center justify-end gap-1.5">
+                                    <div className="flex items-center justify-end gap-1">
+                                      {vatFilter === "with_vat" && item.withVat && toTaxConversionTarget(item) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const t = toTaxConversionTarget(item);
+                                            if (t) openBulkConvertModal([t]);
+                                          }}
+                                          className="px-1.5 py-1 rounded border border-emerald-600/40 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold transition cursor-pointer"
+                                          title="Attach Official FS # & Post Inc-VAT Sale to Tax Ledger"
+                                        >
+                                          To Tax
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={() => handleOpenEdit(item)}
-                                        className="px-2 py-1 rounded border border-border text-xs font-bold text-foreground hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                                        className="px-1.5 py-1 rounded border border-border text-[11px] font-bold text-foreground hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                                         title="Edit Sale / Dispatch Record"
                                       >
                                         Edit
@@ -1908,10 +2383,10 @@ export function SalesView() {
                                       <button
                                         type="button"
                                         onClick={openDeliveryInvoice}
-                                        className="px-2 py-1 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold transition cursor-pointer"
-                                        title="Print Official Delivery Invoice"
+                                        className="px-1.5 py-1 rounded bg-slate-900 hover:bg-black text-white text-[11px] font-bold transition cursor-pointer"
+                                        title="Print Goods Delivery Note"
                                       >
-                                        Delivery Invoice
+                                        GDN
                                       </button>
                                       {(item.rawSale || (item.rawOrder && item.rawDispatchId)) && (
                                         <button
@@ -1925,7 +2400,7 @@ export function SalesView() {
                                               isDispatch: item.sourceType === "order_dispatch",
                                             })
                                           }
-                                          className="px-2 py-1 rounded border border-border text-xs font-bold text-foreground hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                                          className="px-1.5 py-1 rounded border border-border text-[11px] font-bold text-foreground hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                                           title={
                                             item.sourceType === "order_dispatch"
                                               ? "Delete Dispatched Sale, Restore Stock & Update Order"
@@ -1948,7 +2423,7 @@ export function SalesView() {
                 </tbody>
                 <tfoot>
                   <tr className="border-t-2 border-slate-300 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/80 text-xs font-black text-foreground">
-                    <td colSpan={4} className="px-3 py-3 uppercase tracking-wider">
+                    <td colSpan={5} className="px-2 py-2.5 uppercase tracking-wider">
                       <div>{isFiltered ? `Filtered Total (${filtered.length} records)` : `Total All Sales (${filtered.length} records)`}</div>
                       {summaryMetrics.blocksByType.length > 1 && (
                         <div className="text-[11px] font-bold normal-case tracking-normal text-muted-foreground mt-0.5">
@@ -1958,22 +2433,22 @@ export function SalesView() {
                         </div>
                       )}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
+                    <td className="px-2 py-2.5 text-right tabular-nums">
                       {formatNumber(summaryMetrics.totalBlocksSold)}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums text-muted-foreground font-semibold">
+                    <td className="px-2 py-2.5 text-right tabular-nums text-muted-foreground font-semibold">
                       —
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
+                    <td className="px-2 py-2.5 text-right tabular-nums">
                       {formatCurrency(summaryMetrics.totalRev)}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
+                    <td className="px-2 py-2.5 text-right tabular-nums">
                       {formatCurrency(summaryMetrics.totalCollected)}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
+                    <td className="px-2 py-2.5 text-right tabular-nums">
                       {formatCurrency(summaryMetrics.totalOutstanding)}
                     </td>
-                    <td colSpan={2} className="px-3 py-3 text-right text-[11px] font-semibold text-muted-foreground">
+                    <td colSpan={2} className="px-2 py-2.5 text-right text-[11px] font-semibold text-muted-foreground">
                       {summaryMetrics.withVatTotal > 0 ? `VAT Incl.: ${formatCurrency(summaryMetrics.withVatTotal)}` : ""}
                     </td>
                   </tr>
@@ -2025,6 +2500,15 @@ export function SalesView() {
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {toSelectionTarget(item) && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${item.referenceNo}`}
+                            checked={selectedKeySet.has(toSelectionTarget(item)!.key)}
+                            onChange={() => toggleSelectSaleKey(toSelectionTarget(item)!.key)}
+                            className="w-4 h-4 rounded accent-slate-900 cursor-pointer"
+                          />
+                        )}
                         <span className="font-mono font-black text-base text-slate-950 dark:text-slate-100">{item.referenceNo}</span>
                         {item.sourceType === "order_dispatch" ? (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-900 text-white">
@@ -2040,6 +2524,16 @@ export function SalesView() {
                             VAT Incl.
                           </span>
                         )}
+                        {item.withVat && !item.hasTaxAttachment && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                            No Attachment
+                          </span>
+                        )}
+                        {item.withWht && item.whtAmount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/10 text-amber-700 border border-amber-500/30">
+                            -3% WHT
+                          </span>
+                        )}
                         {item.fsNo?.trim() && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700">
                             FS #{item.fsNo.trim()}
@@ -2053,17 +2547,24 @@ export function SalesView() {
                         {item.customerPhone ? ` · ${item.customerPhone}` : ""}
                       </p>
                     </div>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
-                        item.paymentStatus === "paid"
-                          ? "bg-slate-100 text-slate-900 border-slate-300"
-                          : item.paymentStatus === "partial"
-                          ? "bg-slate-200 text-slate-900 border-slate-400"
-                          : "bg-slate-900 text-white border-slate-900"
-                      }`}
-                    >
-                      {item.paymentStatus === "paid" ? "Paid" : item.paymentStatus === "partial" ? "Partial" : "Unpaid"}
-                    </span>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          item.paymentStatus === "paid"
+                            ? "bg-slate-100 text-slate-900 border-slate-300"
+                            : item.paymentStatus === "partial"
+                            ? "bg-slate-200 text-slate-900 border-slate-400"
+                            : "bg-slate-900 text-white border-slate-900"
+                        }`}
+                      >
+                        {item.paymentStatus === "paid" ? "Paid" : item.paymentStatus === "partial" ? "Partial" : "Unpaid"}
+                      </span>
+                      {item.paymentMethodLabel && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold border border-slate-300 bg-slate-50 text-slate-700">
+                          {item.paymentMethodLabel}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
@@ -2155,6 +2656,11 @@ export function SalesView() {
                       <div>
                         <p className="text-[10px] uppercase font-bold text-muted-foreground">Total</p>
                         <p className="text-xs font-black text-foreground tabular-nums">{formatCurrency(item.totalPrice)}</p>
+                        {item.withWht && item.whtAmount > 0 && (
+                          <span className="block text-[9px] font-semibold text-amber-700">
+                            −{formatCurrency(item.whtAmount)} WHT
+                          </span>
+                        )}
                       </div>
                       <div>
                         <p className="text-[10px] uppercase font-bold text-muted-foreground">Paid</p>
@@ -2168,6 +2674,18 @@ export function SalesView() {
                   )}
 
                   <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border/60">
+                    {vatFilter === "with_vat" && item.withVat && toTaxConversionTarget(item) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const t = toTaxConversionTarget(item);
+                          if (t) openBulkConvertModal([t]);
+                        }}
+                        className="px-2.5 py-1 rounded border border-emerald-600/40 bg-emerald-50 text-emerald-800 text-xs font-bold hover:bg-emerald-100 transition cursor-pointer"
+                      >
+                        To Tax
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleOpenEdit(item)}
@@ -2201,6 +2719,10 @@ export function SalesView() {
                           quantity: item.quantity,
                           unitPrice: item.unitPrice,
                           totalPrice: item.totalPrice,
+                          grossTotal: item.grossTotal,
+                          withVat: item.withVat,
+                          withWht: item.withWht,
+                          whtAmount: item.whtAmount,
                           items: itemRows.map((r) => {
                             const rHcb = hcbTypes.find((t) => t.id === r.hcb_type_id);
                             const rMach = machines.find((m) => m.id === (r.machine_id || item.machineId));
@@ -2227,7 +2749,7 @@ export function SalesView() {
                       }}
                       className="px-2.5 py-1 rounded bg-slate-900 hover:bg-black text-white text-xs font-bold transition cursor-pointer"
                     >
-                      Delivery Invoice
+                      Goods Delivery Note
                     </button>
                     {(item.rawSale || (item.rawOrder && item.rawDispatchId)) && (
                       <button
@@ -2339,7 +2861,7 @@ export function SalesView() {
                   <input
                     type="text"
                     required
-                    placeholder="Auto from buyer name (e.g. SAN-001)"
+                    placeholder="Auto (GDN-001, or exception e.g. SAN-001)"
                     value={formData.invoice_no}
                     onChange={(e) => {
                       setInvoiceManuallyEdited(Boolean(e.target.value.trim()));
@@ -2352,9 +2874,16 @@ export function SalesView() {
                   <label className="fiseha-label">FS No # (Commercial Inv)</label>
                   <input
                     type="text"
-                    placeholder="Optional e.g. FS-00124"
+                    placeholder="Optional e.g. FS-000001"
                     value={formData.fs_no}
-                    onChange={(e) => setFormData({ ...formData, fs_no: e.target.value })}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFormData({
+                        ...formData,
+                        fs_no: val,
+                        has_tax_attachment: formData.with_vat ? Boolean(val.trim()) : formData.has_tax_attachment,
+                      });
+                    }}
                     className="fiseha-input font-mono font-bold"
                   />
                 </div>
@@ -2421,7 +2950,7 @@ export function SalesView() {
                             invoice_no:
                               !editingSaleId && !editingDispatchTarget && !invoiceManuallyEdited
                                 ? val.trim()
-                                  ? getNextCustomerInvoiceNumber(sales.map((s) => s.invoice_no), val, 3)
+                                  ? getNextCustomerInvoiceNumber(allKnownSaleCodes, val, 3, customers)
                                   : ""
                                 : prev.invoice_no,
                             customer_id: "new",
@@ -2635,27 +3164,113 @@ export function SalesView() {
                 </div>
               </div>
 
-              {/* Includes VAT Checkbox */}
-              <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={formData.with_vat}
-                  onChange={(e) => setFormData({ ...formData, with_vat: e.target.checked })}
-                  className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className="font-bold text-foreground">Includes VAT (15%)</span>
-                <span className="text-[11px] text-muted-foreground ml-auto">
-                  Sale price includes 15% VAT
-                </span>
-              </label>
+              {/* Includes VAT, Tax Attachment & Optional 3% WHT Deduction */}
+              <div className="space-y-2">
+                <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={formData.with_vat}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      const autoFs = checked ? (formData.fs_no.trim() || suggestedFsNo) : formData.fs_no;
+                      setFormData({
+                        ...formData,
+                        with_vat: checked,
+                        fs_no: autoFs,
+                        has_tax_attachment: checked ? Boolean(autoFs.trim()) : false,
+                        with_wht: checked ? formData.with_wht : false,
+                      });
+                    }}
+                    className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                  />
+                  <span className="font-bold text-foreground">Includes VAT (15%)</span>
+                  <span className="text-[11px] text-muted-foreground ml-auto">
+                    Sale price includes 15% VAT
+                  </span>
+                </label>
+
+                {formData.with_vat && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="fiseha-label mb-0">FS No (Tax Ledger Attachment)</label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFormData({
+                            ...formData,
+                            fs_no: suggestedFsNo,
+                            has_tax_attachment: true,
+                          })
+                        }
+                        className="text-[10px] font-bold text-slate-700 underline hover:text-slate-950 cursor-pointer"
+                      >
+                        Use Next ({suggestedFsNo})
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="e.g. FS-000001"
+                      value={formData.fs_no}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFormData({
+                          ...formData,
+                          fs_no: val,
+                          has_tax_attachment: Boolean(val.trim()),
+                        });
+                      }}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      {formData.fs_no.trim() ? `Posts to Tax Ledger with FS No ${formData.fs_no.trim()}` : "Leave empty for sales register only (no tax ledger post)"}
+                    </p>
+                  </div>
+                )}
+
+                {formData.with_vat && (() => {
+                  const isWhtEligible = isBeforeVatWhtEligible(liveGrossTotal, formData.with_vat);
+                  return (
+                    <label
+                      className={`flex items-center gap-2.5 p-2.5 rounded-xl border select-none ${
+                        isWhtEligible
+                          ? "border-amber-500/30 bg-amber-500/5 dark:bg-amber-950/20 cursor-pointer"
+                          : "border-border bg-slate-100/70 dark:bg-slate-800/30 opacity-75 cursor-not-allowed"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!isWhtEligible}
+                        checked={isWhtEligible && formData.with_wht}
+                        onChange={(e) => setFormData({ ...formData, with_wht: e.target.checked })}
+                        className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span className="font-bold text-foreground">Deduct 3% WHT (Before VAT ≥ Br 20,000)</span>
+                      <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 ml-auto">
+                        {!isWhtEligible
+                          ? `Requires Before VAT ≥ ${formatCurrency(WHT_BEFORE_VAT_THRESHOLD)}`
+                          : liveGrossTotal > 0
+                          ? `-${formatCurrency(calculateSaleTaxBreakdown(liveGrossTotal, true, true).whtAmount)}`
+                          : "3% of (Total ÷ 1.15)"}
+                      </span>
+                    </label>
+                  );
+                })()}
+              </div>
 
               <div className="p-3 rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 font-bold flex items-center justify-between">
                 <div>
-                  <span>Total Invoice Value:</span>
+                  <span>
+                    {formData.with_vat && formData.with_wht && liveTaxBreakdown.whtAmount > 0
+                      ? "Net Payable Total:"
+                      : "Total Invoice Value:"}
+                  </span>
                   <span className="block text-[10px] font-normal opacity-85 mt-0.5">
                     {formData.items.length} type{formData.items.length > 1 ? "s" : ""} · {formatNumber(liveTotalQty)} blocks
-                    {formData.with_vat && liveTotalPrice > 0
-                      ? ` · Incl. VAT (${formatCurrency((liveTotalPrice * 15) / 115)})`
+                    {formData.with_vat && liveGrossTotal > 0
+                      ? ` · Before VAT: ${formatCurrency(liveTaxBreakdown.beforeVat)} · VAT: ${formatCurrency(liveTaxBreakdown.vatAmount)}`
+                      : ""}
+                    {formData.with_vat && formData.with_wht && liveTaxBreakdown.whtAmount > 0
+                      ? ` · Gross: ${formatCurrency(liveTaxBreakdown.grossTotal)} − 3% WHT: ${formatCurrency(liveTaxBreakdown.whtAmount)}`
                       : ""}
                   </span>
                 </div>
@@ -2696,16 +3311,12 @@ export function SalesView() {
               {formData.payment_status !== "unpaid" && (
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
-                  <select
+                  <PaymentMethodSelect
                     required
                     value={formData.payment_method}
-                    onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as any })}
+                    onChange={(method) => setFormData({ ...formData, payment_method: method })}
                     className="fiseha-input font-bold"
-                  >
-                    <option value="">-- Select Payment Method --</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Transfer">Bank Transfer</option>
-                  </select>
+                  />
                 </div>
               )}
 
@@ -2888,16 +3499,12 @@ export function SalesView() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
-                  <select
+                  <PaymentMethodSelect
                     required
                     value={receiveMethod}
-                    onChange={(e) => setReceiveMethod(e.target.value as any)}
+                    onChange={(method) => setReceiveMethod(method)}
                     className="fiseha-input font-bold"
-                  >
-                    <option value="">-- Select Payment Method --</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Transfer">Bank Transfer</option>
-                  </select>
+                  />
                 </div>
 
                 <div>
@@ -2953,6 +3560,24 @@ export function SalesView() {
         }}
       />
 
+      {/* Bulk Delete Confirmation Dialog */}
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
+        title={`Delete ${selectedDeleteTargets.length} Selected Sales?`}
+        description={`Deleting ${selectedDeleteTargets.length} selected sales/dispatch invoices will restore their blocks back to yard stock, remove their payment receipts, and update any parent customer orders. This action cannot be undone.`}
+        confirmLabel={`Delete ${selectedDeleteTargets.length} Invoices`}
+        onConfirm={() => {
+          if (selectedDeleteTargets.length > 0) {
+            const ok = deleteSalesBulk(selectedDeleteTargets);
+            if (ok) {
+              setSelectedSaleKeys([]);
+              setBulkDeleteOpen(false);
+            }
+          }
+        }}
+      />
+
       {/* Printable Delivery Invoice Modal */}
       {activeInvoice && (
         <DeliveryInvoiceModal
@@ -2960,6 +3585,14 @@ export function SalesView() {
           onClose={() => setActiveInvoice(null)}
         />
       )}
+
+      {/* Bulk / Single Delivery-to-Tax-Sale Conversion Modal */}
+      <ConvertToTaxSaleModal
+        open={convertModalOpen}
+        onClose={() => setConvertModalOpen(false)}
+        initialTargets={convertTargets}
+        onSuccess={() => setSelectedSaleKeys([])}
+      />
     </div>
   );
 }

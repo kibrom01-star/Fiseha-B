@@ -28,6 +28,16 @@ import type {
   CustomerLedgerStats,
   CustomerLedgerEntry,
   PumicePurchase,
+  PaymentMethod,
+  VatPurchaseRecord,
+  PayrollTaxRecord,
+  TaxSettlementRecord,
+  ManualVatSaleRecord,
+  InternalTransferRecord,
+  PumiceStockTransaction,
+  ProformaInvoice,
+  OfficialLetter,
+  SupplyAgreement,
 } from "../types";
 import {
   COMPANY_DEFAULTS,
@@ -35,27 +45,51 @@ import {
   DEFAULT_HCB_TYPES,
   DEFAULT_LABOUR_RATES,
   quintalToBags,
-  normalizeLegacyHcbDescription,
 } from "../lib/constants";
 import {
   todayISO,
   isoDate,
   getSaleNetRevenue,
+  calculateSaleTaxBreakdown,
   getNextSequentialCode,
   getNextCustomerInvoiceNumber,
   normalizeEntityName,
   normalizeEntityKey,
   chooseBetterDisplayCase,
   canonicalizeEntityName,
+  toGdnDocumentNumber,
 } from "../lib/format";
+import { round2 } from "../lib/taxLedger";
 import { notifySuccess, notifyError } from "../lib/notify";
 import { desktopBridge } from "../lib/desktopBridge";
-import { hydrateDraftsAndKvFromDesktop } from "../lib/draftStorage";
+import { clearAllDrafts, hydrateDraftsAndKvFromDesktop, saveKvMirror } from "../lib/draftStorage";
 import { recordLoadedByInput } from "../lib/loadedByHistory";
 import { computeUpdatedOrderTotals } from "../lib/orderEdit";
 import { getNextTripNumber, sortDispatchesAsc } from "../lib/tripOrder";
-import { getNextReceiptCode } from "../lib/receiptOrder";
-import { collectBackupExtras, restoreBackupExtras } from "../lib/backupExtras";
+import { getNextReceiptCode, getNextLabourVoucherCode } from "../lib/receiptOrder";
+import {
+  BACKUP_EXTRA_STORAGE_KEYS,
+  clearAllBackupExtras,
+  collectBackupExtras,
+  restoreBackupExtras,
+} from "../lib/backupExtras";
+import {
+  EXTERNAL_DEPOSIT_SOURCE,
+  getDefaultBankPaymentMethod,
+  isBankPaymentMethod,
+  isCashPaymentMethod,
+} from "../lib/bankAccounts";
+import { computePumiceStockSummary, type PumiceStockSummary } from "../lib/pumiceStock";
+import { saveAutoSnapshot } from "../lib/autoSnapshots";
+import { buildDemoSeedData } from "./demoSeed";
+import {
+  mergeLabourRates as mergeLabourRatesHelper,
+  normalizeLoadedPayload,
+} from "./dataNormalization";
+import {
+  computeBulkDeliveryTaxPlan,
+  type VatPricingConversionMode,
+} from "../lib/taxLedger";
 
 interface DataContextType {
   // Config & Theme
@@ -84,18 +118,50 @@ interface DataContextType {
   createProduction: (p: Omit<ProductionRecord, "id" | "created_at" | "total_panels" | "total_blocks" | "good_blocks">) => boolean;
   updateProduction: (id: string, p: Partial<ProductionRecord>) => boolean;
   deleteProduction: (id: string) => boolean;
+  deleteProductionsBulk: (ids: string[]) => boolean;
 
   sales: SaleRecord[];
   payments: CustomerPayment[];
-  createSale: (s: Omit<SaleRecord, "id" | "created_at" | "total_price">, initialPayment?: number, paymentMethod?: "Cash" | "Transfer") => boolean;
+  createSale: (s: Omit<SaleRecord, "id" | "created_at" | "total_price">, initialPayment?: number, paymentMethod?: PaymentMethod) => boolean;
   updateSale: (
     id: string,
     s: Partial<Omit<SaleRecord, "id" | "created_at">>,
-    paymentConfig?: { payment_status?: "full" | "partial" | "unpaid"; paid_amount?: number; payment_method?: "Cash" | "Transfer" }
+    paymentConfig?: { payment_status?: "full" | "partial" | "unpaid"; paid_amount?: number; payment_method?: PaymentMethod }
   ) => boolean;
-  addPaymentToSale: (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string, note?: string) => boolean;
-  recordCustomerAccountPayment: (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string, refNo?: string) => boolean;
+  addPaymentToSale: (saleId: string, amount: number, method: PaymentMethod, refNo?: string, date?: string, note?: string) => boolean;
+  updateCustomerPayment: (
+    id: string,
+    updates: {
+      date: string;
+      amount: number;
+      method: PaymentMethod;
+      reference_number?: string;
+      note?: string;
+    }
+  ) => boolean;
+  updateCustomerPaymentGroup: (
+    ids: string[],
+    updates: {
+      date: string;
+      amount: number;
+      method: PaymentMethod;
+      reference_number?: string;
+      note?: string;
+    }
+  ) => boolean;
+  deleteCustomerPayment: (id: string) => boolean;
+  recordCustomerAccountPayment: (customerId: string, amount: number, method: PaymentMethod, date: string, note?: string, refNo?: string) => boolean;
+  convertDeliveryInvoicesToTaxSales: (input: {
+    targets: Array<{ saleId?: string; orderId?: string; dispatchId?: string }>;
+    fs_no?: string;
+    tax_invoice_date: string;
+    with_vat?: boolean;
+    with_wht: boolean;
+    vat_pricing_mode: VatPricingConversionMode;
+    customer_tin?: string;
+  }) => boolean;
   deleteSale: (id: string) => boolean;
+  deleteSalesBulk: (targets: Array<{ saleId?: string; orderId?: string; dispatchId?: string }>) => boolean;
 
   // Customer Orders, Price Setting & Quotations
   orders: CustomerOrder[];
@@ -103,9 +169,10 @@ interface DataContextType {
     order: Omit<CustomerOrder, "id" | "order_number" | "created_at" | "status"> & {
       unit_price?: number;
       with_vat?: boolean;
+      with_wht?: boolean;
       owner_notes?: string;
       paid_amount?: number;
-      payment_method?: "Cash" | "Transfer";
+      payment_method?: PaymentMethod;
       items?: Array<{ hcb_type_id: string; quantity: number; unit_price?: number }>;
     }
   ) => CustomerOrder;
@@ -134,8 +201,11 @@ interface DataContextType {
       loaded_by?: string;
       delivery_location?: string;
       fs_no?: string;
+      with_vat?: boolean;
+      has_tax_attachment?: boolean;
+      with_wht?: boolean;
       paid_amount?: number;
-      payment_method?: "Cash" | "Transfer";
+      payment_method?: PaymentMethod;
       notes?: string;
     }
   ) => boolean;
@@ -150,6 +220,8 @@ interface DataContextType {
       items?: Array<{ hcb_type_id: string; quantity: number; machine_id?: string; unit_price?: number }>;
       unit_price?: number;
       with_vat?: boolean;
+      has_tax_attachment?: boolean;
+      with_wht?: boolean;
       sale_invoice_no?: string;
       fs_no?: string;
       truck_plate?: string;
@@ -162,7 +234,7 @@ interface DataContextType {
       paymentConfig?: {
         payment_status?: "full" | "partial" | "unpaid";
         paid_amount?: number;
-        payment_method?: "Cash" | "Transfer";
+        payment_method?: PaymentMethod;
       };
     }
   ) => boolean;
@@ -204,12 +276,37 @@ interface DataContextType {
     }
   ) => boolean;
   updateMaterialSupplier: (oldSupplierName: string, updates: { supplier_name: string }) => boolean;
-  payMaterialPurchase: (purchaseId: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string) => boolean;
-  paySupplierBalance: (supplierName: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string) => boolean;
-  payPumicePurchase: (purchaseId: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string) => boolean;
-  payPumiceVendorBalance: (vendorName: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string) => boolean;
+  payMaterialPurchase: (purchaseId: string, amount: number, method: PaymentMethod, referenceNo?: string) => boolean;
+  paySupplierBalance: (supplierName: string, amount: number, method: PaymentMethod, referenceNo?: string) => boolean;
+  payPumicePurchase: (purchaseId: string, amount: number, method: PaymentMethod, referenceNo?: string) => boolean;
+  payPumiceVendorBalance: (vendorName: string, amount: number, method: PaymentMethod, referenceNo?: string) => boolean;
+  updateSupplierPayment: (
+    id: string,
+    updates: {
+      date: string;
+      supplier_name: string;
+      amount: number;
+      method: PaymentMethod;
+      reference_no?: string;
+      notes?: string;
+    }
+  ) => boolean;
+  updateSupplierPaymentGroup: (
+    ids: string[],
+    updates: {
+      date: string;
+      supplier_name: string;
+      amount: number;
+      method: PaymentMethod;
+      reference_no?: string;
+      notes?: string;
+    }
+  ) => boolean;
+  deleteSupplierPayment: (id: string) => boolean;
   deleteMaterialPurchase: (id: string) => boolean;
+  deleteMaterialPurchasesBulk: (ids: string[]) => boolean;
   deletePumicePurchase: (id: string) => boolean;
+  deletePumicePurchasesBulk: (ids: string[]) => boolean;
   cementTransactions: CementTransaction[];
   hcbTransactions: HcbStockTransaction[];
   cementOtherUses: CementOtherUse[];
@@ -219,6 +316,7 @@ interface DataContextType {
   // Finance
   expenses: ExpenseRecord[];
   addExpense: (e: Omit<ExpenseRecord, "id" | "created_at">) => boolean;
+  updateExpense: (id: string, e: Omit<ExpenseRecord, "id" | "created_at">) => boolean;
   deleteExpense: (id: string) => boolean;
   labourRates: LabourRate[];
   updateLabourRate: (id: string, rate: Partial<LabourRate>) => void;
@@ -227,7 +325,74 @@ interface DataContextType {
   resetLabourRatesToDefault: () => void;
   labourPayments: LabourPayment[];
   addLabourPayment: (lp: Omit<LabourPayment, "id" | "created_at"> & { total_amount?: number }) => boolean;
+  updateLabourPayment: (id: string, updates: Partial<Omit<LabourPayment, "id" | "created_at">>) => boolean;
   deleteLabourPayment: (id: string) => boolean;
+  deleteReceiptsAndPaymentsBulk: (
+    items: Array<{
+      kind: "customer-receipt" | "supplier-payment" | "expense" | "labour-payment" | "tax-settlement";
+      id: string;
+    }>
+  ) => boolean;
+
+  // Government Tax & VAT Ledger
+  vatPurchases: VatPurchaseRecord[];
+  addVatPurchase: (vp: Omit<VatPurchaseRecord, "id" | "created_at">) => boolean;
+  updateVatPurchase: (id: string, updates: Partial<VatPurchaseRecord>) => boolean;
+  deleteVatPurchase: (id: string) => boolean;
+  payrollTaxes: PayrollTaxRecord[];
+  addPayrollTax: (pt: Omit<PayrollTaxRecord, "id" | "created_at">) => boolean;
+  togglePayrollTaxStatus: (id: string) => boolean;
+  deletePayrollTax: (id: string) => boolean;
+  taxSettlements: TaxSettlementRecord[];
+  addTaxSettlement: (ts: Omit<TaxSettlementRecord, "id" | "created_at">) => boolean;
+  updateTaxSettlement: (id: string, updates: Partial<Omit<TaxSettlementRecord, "id" | "created_at">>) => boolean;
+  deleteTaxSettlement: (id: string) => boolean;
+  manualVatSales: ManualVatSaleRecord[];
+  addManualVatSale: (ms: Omit<ManualVatSaleRecord, "id" | "created_at">) => boolean;
+  updateManualVatSale: (id: string, updates: Partial<ManualVatSaleRecord>) => boolean;
+  deleteManualVatSale: (id: string) => boolean;
+  updateTaxLedgerFsNumbers: (
+    updates: Array<{
+      targetKind: "sale" | "batch" | "order" | "manual" | "vat-purchase";
+      targetIds: string[];
+      field: "fs_no" | "wht_fs_no";
+      value: string;
+    }>
+  ) => boolean;
+
+  // Cash <-> Bank & Bank <-> Bank Internal Transfers
+  internalTransfers: InternalTransferRecord[];
+  addInternalTransfer: (tx: Omit<InternalTransferRecord, "id" | "created_at">) => boolean;
+  updateInternalTransfer: (
+    id: string,
+    updates: Partial<Omit<InternalTransferRecord, "id" | "created_at">>
+  ) => boolean;
+  deleteInternalTransfer: (id: string) => boolean;
+  hiddenBankStatementIds: string[];
+  hideBankStatementEntry: (entryId: string, summaryLabel?: string) => void;
+  hideBankStatementEntriesBulk: (entryIds: string[], summaryLabel?: string) => void;
+  restoreBankStatementEntry: (entryId: string) => void;
+  restoreAllBankStatementEntries: () => void;
+
+  // Pumice Stock Ledger & Alerts
+  pumiceTransactions: PumiceStockTransaction[];
+  pumiceStockTrucks: number;
+  pumiceStockSummary: PumiceStockSummary;
+  addPumiceStockEntry: (entry: {
+    date: string;
+    type: "Opening Stock" | "Production Usage" | "Adjustment";
+    quantity_trucks: number;
+    notes?: string;
+  }) => boolean;
+  deletePumiceStockEntry: (id: string) => boolean;
+
+  // Centralized Commercial Documents (Proforma Invoices, Official Letters & Supply Agreements)
+  proformaInvoices: ProformaInvoice[];
+  setProformaInvoices: React.Dispatch<React.SetStateAction<ProformaInvoice[]>>;
+  officialLetters: OfficialLetter[];
+  setOfficialLetters: React.Dispatch<React.SetStateAction<OfficialLetter[]>>;
+  supplyAgreements: SupplyAgreement[];
+  setSupplyAgreements: React.Dispatch<React.SetStateAction<SupplyAgreement[]>>;
 
   // Audit Log
   auditLogs: AuditLogEntry[];
@@ -297,24 +462,7 @@ const STORAGE_KEY = "fiseha_mfg_store_v1";
 
 const DataContext = createContext<DataContextType | null>(null);
 
-export function mergeLabourRates(saved: LabourRate[]): LabourRate[] {
-  const map = new Map<string, LabourRate>();
-  DEFAULT_LABOUR_RATES.forEach((def) => {
-    map.set(def.rate_type.toLowerCase().trim(), { ...def });
-  });
-  if (Array.isArray(saved)) {
-    saved.forEach((item) => {
-      if (!item || !item.rate_type) return;
-      const key = item.rate_type.toLowerCase().trim();
-      if (map.has(key)) {
-        map.set(key, { ...map.get(key)!, ...item });
-      } else {
-        map.set(key, item);
-      }
-    });
-  }
-  return Array.from(map.values());
-}
+export const mergeLabourRates = mergeLabourRatesHelper;
 
 export function DataProvider({ children }: { children: React.ReactNode }) {
   // Always light mode as requested across the entire application
@@ -383,6 +531,39 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [labourRates, setLabourRates] = useState<LabourRate[]>(DEFAULT_LABOUR_RATES);
   const [labourPayments, setLabourPayments] = useState<LabourPayment[]>([]);
+  const [vatPurchases, setVatPurchases] = useState<VatPurchaseRecord[]>([]);
+  const [payrollTaxes, setPayrollTaxes] = useState<PayrollTaxRecord[]>([]);
+  const [taxSettlements, setTaxSettlements] = useState<TaxSettlementRecord[]>([]);
+  const [manualVatSales, setManualVatSales] = useState<ManualVatSaleRecord[]>([]);
+  const [internalTransfers, setInternalTransfers] = useState<InternalTransferRecord[]>([]);
+  const [pumiceTransactions, setPumiceTransactions] = useState<PumiceStockTransaction[]>([]);
+  const [proformaInvoices, setProformaInvoices] = useState<ProformaInvoice[]>(() => {
+    try {
+      const saved = localStorage.getItem(BACKUP_EXTRA_STORAGE_KEYS.proformas);
+      const parsed = saved ? JSON.parse(saved) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [officialLetters, setOfficialLetters] = useState<OfficialLetter[]>(() => {
+    try {
+      const saved = localStorage.getItem(BACKUP_EXTRA_STORAGE_KEYS.officialLetters);
+      const parsed = saved ? JSON.parse(saved) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [supplyAgreements, setSupplyAgreements] = useState<SupplyAgreement[]>(() => {
+    try {
+      const saved = localStorage.getItem(BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements);
+      const parsed = saved ? JSON.parse(saved) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
   // Audit log helper (declared first before consumers)
@@ -400,449 +581,25 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
   // Seed demo data
   const seedDemoData = useCallback(() => {
-    const today = todayISO();
-    const d = new Date();
-    const yesterday = isoDate(new Date(d.getTime() - 86400000));
-    const twoDaysAgo = isoDate(new Date(d.getTime() - 86400000 * 2));
-    const threeDaysAgo = isoDate(new Date(d.getTime() - 86400000 * 3));
-
-    const initialCustomers: Customer[] = [
-      { id: "cust-1", name: "AfroTsion Real Estate", phone: "0922446688", address: "Bole Medhanialem Site 3", account_type: "Corporate", credit_limit: 200000, created_at: threeDaysAgo },
-      { id: "cust-2", name: "Teklehaimanot Contractors", phone: "0911223344", address: "Goro Industrial Village", account_type: "Corporate", credit_limit: 150000, created_at: threeDaysAgo },
-      { id: "cust-3", name: "Midroc Construction Site 4", phone: "0933557799", address: "Lemikura Ring Road", account_type: "Corporate", credit_limit: 250000, created_at: twoDaysAgo },
-      { id: "cust-4", name: "Lemikura Residential Project", phone: "0944668800", address: "Around Goro Silasie", account_type: "Individual", credit_limit: 100000, created_at: yesterday },
-    ];
-
-    const initialPurchases: MaterialPurchase[] = [
-      {
-        id: "mp-1",
-        date: threeDaysAgo,
-        material_name: "Cement",
-        supplier_name: "Dangote Cement Factory",
-        quantity: 100,
-        unit: "Quintals",
-        unit_price: 1150,
-        total_price: 115000,
-        payment_method: "Transfer",
-        unloaded_by_labour: true,
-        reference_no: "PUR-001",
-        notes: "Direct depot supply (200 bags)",
-        created_at: threeDaysAgo,
-      },
-      {
-        id: "mp-2",
-        date: twoDaysAgo,
-        material_name: "Pumice",
-        supplier_name: "Debre Zeit Pumice Quarries",
-        quantity: 3,
-        unit: "Truck",
-        unit_price: 9500,
-        total_price: 28500,
-        payment_method: "Cash",
-        reference_no: "PUR-002",
-        notes: "Grade A coarse pumice aggregate",
-        created_at: twoDaysAgo,
-      },
-      {
-        id: "mp-3",
-        date: yesterday,
-        material_name: "Aggregate",
-        supplier_name: "Akaki Stone Crusher",
-        quantity: 2,
-        unit: "Truck",
-        unit_price: 12000,
-        total_price: 24000,
-        payment_method: "Transfer",
-        reference_no: "PUR-003",
-        notes: "0-1 crushed fine stone",
-        created_at: yesterday,
-      },
-    ];
-
-    const initialCementTx: CementTransaction[] = [
-      { id: "ctx-open", date: threeDaysAgo, type: "Opening Stock", quantity_bags: 120, notes: "Inventory carry forward", created_at: threeDaysAgo },
-      { id: "ctx-p1", date: threeDaysAgo, type: "Purchase", quantity_bags: 200, ref_id: "mp-1", notes: "100 Quintals purchase", created_at: threeDaysAgo },
-    ];
-
-    const initialProd: ProductionRecord[] = [
-      {
-        id: "prod-1",
-        date: twoDaysAgo,
-        machine_id: "m-1",
-        hcb_type_id: "hcb-20",
-        cement_bags_used: 25,
-        panels_per_cement_bag: 15,
-        total_panels: 375,
-        blocks_per_panel: 4,
-        total_blocks: 1500,
-        broken_blocks: 22,
-        good_blocks: 1478,
-        notes: "Regular run - good compaction",
-        created_at: twoDaysAgo,
-      },
-      {
-        id: "prod-2",
-        date: yesterday,
-        machine_id: "m-1",
-        hcb_type_id: "hcb-15",
-        cement_bags_used: 20,
-        panels_per_cement_bag: 16,
-        total_panels: 320,
-        blocks_per_panel: 5,
-        total_blocks: 1600,
-        broken_blocks: 18,
-        good_blocks: 1582,
-        notes: "Regular mix",
-        created_at: yesterday,
-      },
-      {
-        id: "prod-3",
-        date: today,
-        machine_id: "m-2",
-        hcb_type_id: "hcb-20",
-        cement_bags_used: 30,
-        panels_per_cement_bag: 15,
-        total_panels: 450,
-        blocks_per_panel: 4,
-        total_blocks: 1800,
-        broken_blocks: 25,
-        good_blocks: 1775,
-        notes: "High efficiency batch today",
-        created_at: today,
-      },
-    ];
-
-    // Cement usage for productions
-    initialCementTx.push(
-      { id: "ctx-prod1", date: twoDaysAgo, type: "Production Usage", quantity_bags: -25, ref_id: "prod-1", notes: "Used for HCB 20", created_at: twoDaysAgo },
-      { id: "ctx-prod2", date: yesterday, type: "Production Usage", quantity_bags: -20, ref_id: "prod-2", notes: "Used for HCB 15", created_at: yesterday },
-      { id: "ctx-prod3", date: today, type: "Production Usage", quantity_bags: -30, ref_id: "prod-3", notes: "Used for HCB 20", created_at: today }
-    );
-
-    // Initial other cement use
-    const initialOtherUse: CementOtherUse[] = [
-      {
-        id: "cou-1",
-        date: yesterday,
-        quantity_bags: 5,
-        purpose: "Maintenance / Foundation",
-        responsible_person: "Mekonnen W.",
-        notes: "Machine base anchoring and curing pad repair",
-        created_at: yesterday,
-      },
-    ];
-    initialCementTx.push({
-      id: "ctx-other1",
-      date: yesterday,
-      type: "Other Usage",
-      quantity_bags: -5,
-      ref_id: "cou-1",
-      notes: "Machine base anchoring",
-      created_at: yesterday,
-    });
-
-    // Initial HCB stock transactions
-    const initialHcbTx: HcbStockTransaction[] = [
-      // Opening stocks
-      { id: "htx-o1", date: threeDaysAgo, machine_id: "m-1", hcb_type_id: "hcb-20", type: "Opening Stock", quantity: 800, notes: "Yard count", created_at: threeDaysAgo },
-      { id: "htx-o2", date: threeDaysAgo, machine_id: "m-1", hcb_type_id: "hcb-15", type: "Opening Stock", quantity: 600, notes: "Yard count", created_at: threeDaysAgo },
-      { id: "htx-o3", date: threeDaysAgo, machine_id: "m-2", hcb_type_id: "hcb-20", type: "Opening Stock", quantity: 500, notes: "Yard count", created_at: threeDaysAgo },
-      { id: "htx-o4", date: threeDaysAgo, machine_id: "m-2", hcb_type_id: "hcb-10", type: "Opening Stock", quantity: 900, notes: "Yard count", created_at: threeDaysAgo },
-      { id: "htx-o5", date: threeDaysAgo, machine_id: "m-1", hcb_type_id: "hcb-24", type: "Opening Stock", quantity: 450, notes: "Yard count", created_at: threeDaysAgo },
-      { id: "htx-o6", date: threeDaysAgo, machine_id: "m-2", hcb_type_id: "hcb-24", type: "Opening Stock", quantity: 350, notes: "Yard count", created_at: threeDaysAgo },
-
-      // Production additions
-      { id: "htx-p1", date: twoDaysAgo, machine_id: "m-1", hcb_type_id: "hcb-20", type: "Production", quantity: 1478, ref_id: "prod-1", created_at: twoDaysAgo },
-      { id: "htx-p2", date: yesterday, machine_id: "m-1", hcb_type_id: "hcb-15", type: "Production", quantity: 1582, ref_id: "prod-2", created_at: yesterday },
-      { id: "htx-p3", date: today, machine_id: "m-2", hcb_type_id: "hcb-20", type: "Production", quantity: 1775, ref_id: "prod-3", created_at: today },
-    ];
-
-    // Initial Sales
-    const initialSales: SaleRecord[] = [
-      {
-        id: "sale-1",
-        invoice_no: "INV-001",
-        date: yesterday,
-        customer_id: "cust-1",
-        customer_name: "AfroTsion Real Estate",
-        customer_phone: "0922446688",
-        machine_id: "m-1",
-        hcb_type_id: "hcb-20",
-        quantity: 1200,
-        unit_price: 34,
-        total_price: 40800,
-        loading_status: "Loaded by Labour",
-        site_delivery: true,
-        delivery_location: "Bole Medhanialem Site 3",
-        notes: "Direct site shipment",
-        created_at: yesterday,
-      },
-      {
-        id: "sale-2",
-        invoice_no: "INV-002",
-        date: today,
-        customer_id: "cust-2",
-        customer_name: "Teklehaimanot Contractors",
-        customer_phone: "0911223344",
-        machine_id: "m-1",
-        hcb_type_id: "hcb-15",
-        quantity: 900,
-        unit_price: 28,
-        total_price: 25200,
-        loading_status: "Loaded by Labour",
-        site_delivery: false,
-        delivery_location: "Factory Yard Pickup",
-        notes: "Cash on delivery",
-        created_at: today,
-      },
-      {
-        id: "sale-3",
-        invoice_no: "INV-003",
-        date: today,
-        customer_id: "cust-3",
-        customer_name: "Midroc Construction Site 4",
-        customer_phone: "0933557799",
-        machine_id: "m-2",
-        hcb_type_id: "hcb-20",
-        quantity: 800,
-        unit_price: 34,
-        total_price: 27200,
-        loading_status: "Not Loaded by Labour",
-        site_delivery: false,
-        notes: "Partial payment agreed",
-        created_at: today,
-      },
-    ];
-
-    // Deduct stock for sales
-    initialHcbTx.push(
-      { id: "htx-s1", date: yesterday, machine_id: "m-1", hcb_type_id: "hcb-20", type: "Sale", quantity: -1200, ref_id: "sale-1", created_at: yesterday },
-      { id: "htx-s2", date: today, machine_id: "m-1", hcb_type_id: "hcb-15", type: "Sale", quantity: -900, ref_id: "sale-2", created_at: today },
-      { id: "htx-s3", date: today, machine_id: "m-2", hcb_type_id: "hcb-20", type: "Sale", quantity: -800, ref_id: "sale-3", created_at: today }
-    );
-
-    // Initial payments for sales
-    const initialPayments: CustomerPayment[] = [
-      { id: "pay-1", sale_id: "sale-1", amount: 30000, method: "Transfer", reference_number: "REC-001", date: yesterday, note: "Initial advance transfer", created_at: yesterday },
-      { id: "pay-2", sale_id: "sale-2", amount: 25200, method: "Cash", reference_number: "REC-002", date: today, note: "Fully settled on yard pickup", created_at: today },
-      { id: "pay-3", sale_id: "sale-3", amount: 15000, method: "Transfer", reference_number: "REC-003", date: today, note: "55% advance transfer", created_at: today },
-    ];
-
-    // Initial expenses
-    const initialExpenses: ExpenseRecord[] = [
-      {
-        id: "exp-1",
-        date: yesterday,
-        expense_type: "Fuel",
-        title: "Diesel for CAT 65kVA Generator",
-        price: 4500,
-        paid_to: "TotalEnergies Lemikura",
-        payment_method: "Cash",
-        receipt_no: "TOT-8761",
-        notes: "Power outage operation backup",
-        created_at: yesterday,
-      },
-      {
-        id: "exp-2",
-        date: today,
-        expense_type: "Machine Maintenance",
-        title: "Hydraulic oil replacement & filter check (M1)",
-        price: 3200,
-        paid_to: "Mesfin Engineering Services",
-        payment_method: "Transfer",
-        receipt_no: "MES-0091",
-        notes: "Preventative valve inspection",
-        created_at: today,
-      },
-      {
-        id: "exp-3",
-        date: today,
-        expense_type: "Electricity",
-        title: "Ethiopian Electric Utility monthly prepaid token",
-        price: 5800,
-        paid_to: "EEU Lemikura District",
-        payment_method: "Transfer",
-        receipt_no: "EEU-332991",
-        notes: "Factory line 3-phase meter",
-        created_at: today,
-      },
-    ];
-
-    // Initial Labour Payments
-    const initialLabour: LabourPayment[] = [
-      {
-        id: "lp-1",
-        date: yesterday,
-        worker_name: "Yared & Team (Loading Crew)",
-        labour_rate_id: "lr-2",
-        labour_rate_type: "HCB Loading (Per Block)",
-        quantity_or_units: 1200,
-        unit_rate: 1.2,
-        total_amount: 1440,
-        payment_method: "Cash",
-        voucher_no: "VCH-089",
-        notes: "Loaded 1200 blocks for AfroTsion truck",
-        created_at: yesterday,
-      },
-      {
-        id: "lp-2",
-        date: today,
-        worker_name: "Alemayehu T. (M1 Operator)",
-        labour_rate_id: "lr-4",
-        labour_rate_type: "Machine Operator (Weekly)",
-        quantity_or_units: 1,
-        unit_rate: 2800,
-        total_amount: 2800,
-        payment_method: "Transfer",
-        voucher_no: "VCH-090",
-        notes: "Weekly technician payroll",
-        created_at: today,
-      },
-    ];
-
-    const initialLogs: AuditLogEntry[] = [
-      { id: "l-1", timestamp: today + "T08:30:00.000Z", action: "Record Production", module: "Production", details: "M2 produced 1,775 good blocks (HCB 20)", user: "Admin (Fisha B.)" },
-      { id: "l-2", timestamp: today + "T09:15:00.000Z", action: "Create Sale", module: "Sales", details: "INV-003 to Midroc Construction: 800 blocks", user: "Admin (Fisha B.)" },
-      { id: "l-3", timestamp: today + "T10:00:00.000Z", action: "Record Payment", module: "Sales", details: "Received ETB 15,000 for INV-003 via Transfer", user: "Admin (Fisha B.)" },
-    ];
-
-    const initialOrders: CustomerOrder[] = [
-      {
-        id: "ord-101",
-        order_number: "ORD-001",
-        customer_id: "cust-3",
-        customer_name: "Midroc Construction Site 4",
-        customer_phone: "0933557799",
-        customer_account_type: "Corporate",
-        hcb_type_id: "hcb-20",
-        quantity: 2500,
-        delivery_location: "Lemikura Ring Road Project Site",
-        loading_status: "Loaded by Labour",
-        customer_notes: "Require 2,500 HCB 20 standard blocks. Needs morning delivery.",
-        status: "pending_quote",
-        created_at: today,
-      },
-      {
-        id: "ord-102",
-        order_number: "ORD-002",
-        customer_id: "cust-2",
-        customer_name: "Teklehaimanot Contractors",
-        customer_phone: "0911223344",
-        customer_account_type: "Corporate",
-        hcb_type_id: "hcb-15",
-        quantity: 1200,
-        delivery_location: "Goro Industrial Village Site B",
-        loading_status: "Loaded by Labour",
-        customer_notes: "Partition wall construction blocks.",
-        unit_price: 28,
-        delivery_fee: 1800,
-        total_price: 1200 * 28 + 1800,
-        price_set_by: "Owner (Fiseha Birhane)",
-        price_set_at: today,
-        owner_notes: "Discounted corporate rate applied @ 28 ETB/block. Site delivery arranged.",
-        status: "price_set",
-        created_at: yesterday,
-      },
-      {
-        id: "ord-103",
-        order_number: "ORD-003",
-        customer_id: "cust-1",
-        customer_name: "AfroTsion Real Estate",
-        customer_phone: "0922446688",
-        customer_account_type: "Corporate",
-        hcb_type_id: "hcb-20",
-        quantity: 1500,
-        delivery_location: "Factory Yard Collection",
-        loading_status: "Loaded by Labour",
-        customer_notes: "Customer dispatching own Sino truck to plant yard.",
-        unit_price: 34,
-        delivery_fee: 0,
-        total_price: 1500 * 34,
-        price_set_by: "Owner (Fiseha Birhane)",
-        price_set_at: yesterday,
-        owner_notes: "Standard HCB 20 rate. Labour loading ready at yard.",
-        status: "confirmed",
-        confirmed_at: today,
-        sale_invoice_no: "INV-001",
-        created_at: twoDaysAgo,
-      },
-      {
-        id: "ord-104",
-        order_number: "ORD-004",
-        customer_id: "cust-3",
-        customer_name: "Midroc Mega Commercial Complex",
-        customer_phone: "0933557799",
-        customer_account_type: "Corporate",
-        hcb_type_id: "hcb-20",
-        quantity: 10000,
-        dispatched_quantity: 2400,
-        dispatches: [
-          {
-            id: "disp-104-1",
-            order_id: "ord-104",
-            order_number: "ORD-004",
-            trip_number: 1,
-            date: twoDaysAgo,
-            machine_id: "m-1",
-            quantity: 1200,
-            truck_plate: "AA 3-84729",
-            driver_name: "Tadesse M.",
-            loading_status: "Loaded by Labour",
-            site_delivery: true,
-            delivery_location: "Bole Medhanialem Project Site",
-            sale_invoice_no: "DSP-004-1",
-            notes: "Trip #1 - Morning load",
-            created_at: twoDaysAgo,
-          },
-          {
-            id: "disp-104-2",
-            order_id: "ord-104",
-            order_number: "ORD-004",
-            trip_number: 2,
-            date: yesterday,
-            machine_id: "m-2",
-            quantity: 1200,
-            truck_plate: "AA 3-92144",
-            driver_name: "Bekele K.",
-            loading_status: "Loaded by Labour",
-            site_delivery: true,
-            delivery_location: "Bole Medhanialem Project Site",
-            sale_invoice_no: "DSP-004-2",
-            notes: "Trip #2 - Afternoon load",
-            created_at: yesterday,
-          },
-        ],
-        delivery_location: "Bole Medhanialem Project Site",
-        loading_status: "Loaded by Labour",
-        customer_notes: "Contract for 10,000 blocks (HCB 20). Partial dispatches over 2 weeks.",
-        unit_price: 34,
-        delivery_fee: 15000,
-        total_price: 10000 * 34 + 15000,
-        price_set_by: "Owner (Fiseha Birhane)",
-        price_set_at: threeDaysAgo,
-        owner_notes: "Quoted wholesale rate @ 34 ETB/block. Multi-day haulage agreed.",
-        status: "partially_dispatched",
-        confirmed_at: twoDaysAgo,
-        created_at: threeDaysAgo,
-      },
-    ];
-
-    setCompany(COMPANY_DEFAULTS);
-    setMachines(DEFAULT_MACHINES);
-    setHcbTypes(DEFAULT_HCB_TYPES);
-    setCustomers(initialCustomers);
-    setOrders(initialOrders);
-    setMaterialPurchases(initialPurchases);
-    setCementTransactions(initialCementTx);
-    setProductions(initialProd);
-    setCementOtherUses(initialOtherUse);
-    setHcbTransactions(initialHcbTx);
-    setSales(initialSales);
-    setPayments(initialPayments);
-    setExpenses(initialExpenses);
-    setLabourRates(DEFAULT_LABOUR_RATES);
-    setLabourPayments(initialLabour);
-    setAuditLogs(initialLogs);
+    const seed = buildDemoSeedData();
+    setCompany(seed.company);
+    setMachines(seed.machines);
+    setHcbTypes(seed.hcbTypes);
+    setCustomers(seed.customers);
+    setOrders(seed.orders);
+    setMaterialPurchases(seed.materialPurchases);
+    setCementTransactions(seed.cementTransactions);
+    setProductions(seed.productions);
+    setCementOtherUses(seed.cementOtherUses);
+    setHcbTransactions(seed.hcbTransactions);
+    setSales(seed.sales);
+    setPayments(seed.payments);
+    setExpenses(seed.expenses);
+    setLabourRates(seed.labourRates);
+    setLabourPayments(seed.labourPayments);
+    setInternalTransfers([]);
+    setPumiceTransactions([]);
+    setAuditLogs(seed.auditLogs);
 
     notifySuccess("Demo database initialized with authentic manufacturing records.");
   }, []);
@@ -853,194 +610,36 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const latestDataRef = useRef<any>(null);
 
   const applyLoadedPayload = useCallback((parsed: any) => {
-    if (!parsed || typeof parsed !== "object") return;
-    if (parsed.company) {
-      const comp = parsed.company;
-      const lower = (comp.company_name || "").toLowerCase();
-      if (!comp.company_name || lower.includes("fiseha") || lower.includes("fiseha hcb") || lower.includes("fiseha block")) {
-        comp.company_name = "Fiseha Birhane";
-        comp.app_name = "FISEHA BIRHANE";
-        comp.subtitle = "";
-      }
-      if (comp.company_name_am === undefined) {
-        comp.company_name_am = COMPANY_DEFAULTS.company_name_am;
-      }
-      if (comp.tin === undefined) {
-        comp.tin = "";
-      }
-      setCompany(comp);
-    }
-    if (Array.isArray(parsed.machines) && parsed.machines.length > 0) setMachines(parsed.machines);
-    if (Array.isArray(parsed.hcbTypes) && parsed.hcbTypes.length > 0) {
-      const defaultMap = new Map(DEFAULT_HCB_TYPES.map((d) => [d.id, d]));
-      const filtered: HcbType[] = (parsed.hcbTypes as HcbType[])
-        .filter((t) => t.id !== "hcb-hourdis-24")
-        .map((t) => {
-          const def = defaultMap.get(t.id);
-          const normalizedDesc = normalizeLegacyHcbDescription(t.code, t.description);
-          const finalDesc = normalizedDesc || def?.description || t.description;
-          const panelsPerBag = t.panels_per_cement_bag ?? def?.panels_per_cement_bag ?? 15;
-          return {
-            ...t,
-            description: finalDesc,
-            panels_per_cement_bag: panelsPerBag,
-          };
-        });
-      const ids = new Set(filtered.map((t) => t.id));
-      DEFAULT_HCB_TYPES.forEach((def) => {
-        if (!ids.has(def.id)) {
-          filtered.push(def);
-        }
-      });
-      setHcbTypes(filtered);
-    }
-    // Deduplicate & canonicalize case-variant customers, suppliers, and pumice vendors on load
-    const rawCustomers: Customer[] = Array.isArray(parsed.customers) ? parsed.customers : [];
-    const rawOrders: CustomerOrder[] = Array.isArray(parsed.orders) ? parsed.orders : [];
-    const rawSales: SaleRecord[] = Array.isArray(parsed.sales) ? parsed.sales : [];
-    const rawMatPurchases: MaterialPurchase[] = Array.isArray(parsed.materialPurchases) ? parsed.materialPurchases : [];
-    const rawPumicePurchases: PumicePurchase[] = Array.isArray(parsed.pumicePurchases) ? parsed.pumicePurchases : [];
-    const rawSupPayments: SupplierPayment[] = Array.isArray(parsed.supplierPayments) ? parsed.supplierPayments : [];
-
-    // 1. Merge case-duplicate Customers (e.g. "abebe" + "ABEBE")
-    const custMap = new Map<string, Customer>();
-    const custIdRemap = new Map<string, string>();
-    for (const c of rawCustomers) {
-      const cleanName = normalizeEntityName(c?.name);
-      const key = cleanName.toLowerCase();
-      if (!key) continue;
-      const existing = custMap.get(key);
-      if (!existing) {
-        custMap.set(key, { ...c, name: cleanName });
-        custIdRemap.set(c.id, c.id);
-      } else {
-        custIdRemap.set(c.id, existing.id);
-        existing.name = chooseBetterDisplayCase(existing.name, cleanName);
-        if (!existing.phone && c.phone?.trim()) existing.phone = c.phone.trim();
-        if (!existing.tin && c.tin?.trim()) existing.tin = c.tin.trim();
-        if (!existing.address && c.address?.trim()) existing.address = c.address.trim();
-        if (!existing.truck_plate && c.truck_plate?.trim()) existing.truck_plate = c.truck_plate.trim().toUpperCase();
-        if (!existing.driver_name && c.driver_name?.trim()) existing.driver_name = normalizeEntityName(c.driver_name);
-        if (!existing.credit_limit && c.credit_limit) existing.credit_limit = c.credit_limit;
-      }
-    }
-    const dedupedCustomers = Array.from(custMap.values());
-    const custByKey = new Map<string, Customer>(dedupedCustomers.map((c) => [normalizeEntityKey(c.name), c]));
-    const custById = new Map<string, Customer>(dedupedCustomers.map((c) => [c.id, c]));
-
-    const parseItemsArray = <T,>(val: unknown): T[] | undefined => {
-      if (Array.isArray(val)) return val as T[];
-      if (typeof val === "string" && val.trim().startsWith("[")) {
-        try {
-          const arr = JSON.parse(val);
-          return Array.isArray(arr) ? (arr as T[]) : undefined;
-        } catch {
-          return undefined;
-        }
-      }
-      return undefined;
-    };
-
-    const normalizedOrders = rawOrders.map((o) => {
-      const remappedId = o.customer_id ? custIdRemap.get(o.customer_id) || o.customer_id : undefined;
-      const matchedCust =
-        (remappedId ? custById.get(remappedId) : undefined) ||
-        custByKey.get(normalizeEntityKey(o.customer_name));
-      const parsedItems = parseItemsArray<CustomerOrderItem>((o as any).items ?? (o as any).items_json);
-      const parsedDispatches = Array.isArray(o.dispatches)
-        ? sortDispatchesAsc(
-            o.dispatches.map((d) => {
-              const dItems = parseItemsArray<OrderDispatchItem>((d as any).items ?? (d as any).items_json);
-              return dItems ? { ...d, items: dItems } : d;
-            })
-          )
-        : o.dispatches;
-      return {
-        ...o,
-        items: parsedItems && parsedItems.length > 0 ? parsedItems : undefined,
-        dispatches: parsedDispatches,
-        customer_id: matchedCust ? matchedCust.id : o.customer_id,
-        customer_name: matchedCust ? matchedCust.name : normalizeEntityName(o.customer_name),
-      };
-    });
-
-    const normalizedSales = rawSales.map((s) => {
-      const remappedId = s.customer_id ? custIdRemap.get(s.customer_id) || s.customer_id : undefined;
-      const matchedCust =
-        (remappedId ? custById.get(remappedId) : undefined) ||
-        custByKey.get(normalizeEntityKey(s.customer_name));
-      const parsedItems = parseItemsArray<SaleItem>((s as any).items ?? (s as any).items_json);
-      return {
-        ...s,
-        items: parsedItems && parsedItems.length > 0 ? parsedItems : undefined,
-        customer_id: matchedCust ? matchedCust.id : s.customer_id,
-        customer_name: matchedCust ? matchedCust.name : normalizeEntityName(s.customer_name),
-      };
-    });
-
-    // 2. Canonicalize Material Suppliers across purchases & supplierPayments
-    const supplierDisplayMap = new Map<string, string>();
-    for (const mp of rawMatPurchases) {
-      const clean = normalizeEntityName(mp.supplier_name);
-      const key = clean.toLowerCase();
-      if (!key) continue;
-      supplierDisplayMap.set(key, chooseBetterDisplayCase(supplierDisplayMap.get(key), clean));
-    }
-    const normalizedMatPurchases = rawMatPurchases.map((mp) => {
-      const key = normalizeEntityKey(mp.supplier_name);
-      const canon = key ? supplierDisplayMap.get(key) || normalizeEntityName(mp.supplier_name) : mp.supplier_name;
-      return canon !== mp.supplier_name ? { ...mp, supplier_name: canon } : mp;
-    });
-
-    // 3. Canonicalize Pumice Owners / Drivers / Places
-    const pumiceOwnerMap = new Map<string, string>();
-    const pumiceDriverMap = new Map<string, string>();
-    const pumicePlaceMap = new Map<string, string>();
-    for (const pp of rawPumicePurchases) {
-      const ow = normalizeEntityName(pp.owner_name);
-      if (ow) pumiceOwnerMap.set(ow.toLowerCase(), chooseBetterDisplayCase(pumiceOwnerMap.get(ow.toLowerCase()), ow));
-      const dr = normalizeEntityName(pp.supplier_driver_name);
-      if (dr) pumiceDriverMap.set(dr.toLowerCase(), chooseBetterDisplayCase(pumiceDriverMap.get(dr.toLowerCase()), dr));
-      const pl = normalizeEntityName(pp.material_place);
-      if (pl) pumicePlaceMap.set(pl.toLowerCase(), chooseBetterDisplayCase(pumicePlaceMap.get(pl.toLowerCase()), pl));
-    }
-    const normalizedPumicePurchases = rawPumicePurchases.map((pp) => ({
-      ...pp,
-      owner_name: pp.owner_name ? pumiceOwnerMap.get(normalizeEntityKey(pp.owner_name)) || normalizeEntityName(pp.owner_name) : "",
-      supplier_driver_name: pp.supplier_driver_name
-        ? pumiceDriverMap.get(normalizeEntityKey(pp.supplier_driver_name)) || normalizeEntityName(pp.supplier_driver_name)
-        : "",
-      material_place: pp.material_place
-        ? pumicePlaceMap.get(normalizeEntityKey(pp.material_place)) || normalizeEntityName(pp.material_place)
-        : "",
-    }));
-
-    const normalizedSupPayments = rawSupPayments.map((sp) => {
-      const key = normalizeEntityKey(sp.supplier_name);
-      const canon =
-        supplierDisplayMap.get(key) ||
-        pumiceOwnerMap.get(key) ||
-        pumiceDriverMap.get(key) ||
-        normalizeEntityName(sp.supplier_name);
-      return canon && canon !== sp.supplier_name ? { ...sp, supplier_name: canon } : sp;
-    });
-
-    if (Array.isArray(parsed.customers)) setCustomers(dedupedCustomers);
-    if (Array.isArray(parsed.orders)) setOrders(normalizedOrders);
-    if (Array.isArray(parsed.productions)) setProductions(parsed.productions);
-    if (Array.isArray(parsed.sales)) setSales(normalizedSales);
-    if (Array.isArray(parsed.payments)) setPayments(parsed.payments);
-    if (Array.isArray(parsed.materialPurchases)) setMaterialPurchases(normalizedMatPurchases);
-    if (Array.isArray(parsed.pumicePurchases)) setPumicePurchases(normalizedPumicePurchases);
-    if (Array.isArray(parsed.supplierPayments)) setSupplierPayments(normalizedSupPayments);
-    if (Array.isArray(parsed.cementTransactions)) setCementTransactions(parsed.cementTransactions);
-    if (Array.isArray(parsed.cementOtherUses)) setCementOtherUses(parsed.cementOtherUses);
-    if (Array.isArray(parsed.hcbTransactions)) setHcbTransactions(parsed.hcbTransactions);
-    if (parsed.hcbValuationRates) setHcbValuationRates(parsed.hcbValuationRates);
-    if (Array.isArray(parsed.expenses)) setExpenses(parsed.expenses);
-    if (Array.isArray(parsed.labourRates)) setLabourRates(mergeLabourRates(parsed.labourRates));
-    if (Array.isArray(parsed.labourPayments)) setLabourPayments(parsed.labourPayments);
-    if (Array.isArray(parsed.auditLogs)) setAuditLogs(parsed.auditLogs);
+    const normalized = normalizeLoadedPayload(parsed);
+    if (!normalized) return;
+    if (normalized.company) setCompany(normalized.company);
+    if (normalized.machines) setMachines(normalized.machines);
+    if (normalized.hcbTypes) setHcbTypes(normalized.hcbTypes);
+    if (normalized.customers) setCustomers(normalized.customers);
+    if (normalized.orders) setOrders(normalized.orders);
+    if (normalized.productions) setProductions(normalized.productions);
+    if (normalized.sales) setSales(normalized.sales);
+    if (normalized.payments) setPayments(normalized.payments);
+    if (normalized.materialPurchases) setMaterialPurchases(normalized.materialPurchases);
+    if (normalized.pumicePurchases) setPumicePurchases(normalized.pumicePurchases);
+    if (normalized.supplierPayments) setSupplierPayments(normalized.supplierPayments);
+    if (normalized.cementTransactions) setCementTransactions(normalized.cementTransactions);
+    if (normalized.cementOtherUses) setCementOtherUses(normalized.cementOtherUses);
+    if (normalized.hcbTransactions) setHcbTransactions(normalized.hcbTransactions);
+    if (normalized.hcbValuationRates) setHcbValuationRates(normalized.hcbValuationRates);
+    if (normalized.expenses) setExpenses(normalized.expenses);
+    if (normalized.labourRates) setLabourRates(normalized.labourRates);
+    if (normalized.labourPayments) setLabourPayments(normalized.labourPayments);
+    if (normalized.vatPurchases) setVatPurchases(normalized.vatPurchases);
+    if (normalized.payrollTaxes) setPayrollTaxes(normalized.payrollTaxes);
+    if (normalized.taxSettlements) setTaxSettlements(normalized.taxSettlements);
+    if (normalized.manualVatSales) setManualVatSales(normalized.manualVatSales);
+    if (normalized.internalTransfers) setInternalTransfers(normalized.internalTransfers);
+    if (normalized.pumiceTransactions) setPumiceTransactions(normalized.pumiceTransactions);
+    if (normalized.proformaInvoices) setProformaInvoices(normalized.proformaInvoices);
+    if (normalized.officialLetters) setOfficialLetters(normalized.officialLetters);
+    if (normalized.supplyAgreements) setSupplyAgreements(normalized.supplyAgreements);
+    if (normalized.auditLogs) setAuditLogs(normalized.auditLogs);
   }, []);
 
   // Load from SQLite (WebView2 desktop host) or browser localStorage on mount
@@ -1104,6 +703,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
               } catch {
                 // Ignore localStorage recovery parse error
               }
+              if (Array.isArray(dbData[BACKUP_EXTRA_STORAGE_KEYS.proformas]) && !dbData.proformaInvoices) {
+                dbData.proformaInvoices = dbData[BACKUP_EXTRA_STORAGE_KEYS.proformas];
+              }
+              if (Array.isArray(dbData[BACKUP_EXTRA_STORAGE_KEYS.officialLetters]) && !dbData.officialLetters) {
+                dbData.officialLetters = dbData[BACKUP_EXTRA_STORAGE_KEYS.officialLetters];
+              }
+              if (Array.isArray(dbData[BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements]) && !dbData.supplyAgreements) {
+                dbData.supplyAgreements = dbData[BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements];
+              }
               if (isMounted) applyLoadedPayload(dbData);
               loadedFromDesktop = true;
             }
@@ -1141,6 +749,31 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
+  // Sync centralized commercial documents (Proformas, Letters, Agreements) to localStorage & SQLite kv_store
+  useEffect(() => {
+    if (!isDataLoaded || !isLoadedRef.current) return;
+    try {
+      localStorage.setItem(BACKUP_EXTRA_STORAGE_KEYS.proformas, JSON.stringify(proformaInvoices));
+    } catch {}
+    saveKvMirror(BACKUP_EXTRA_STORAGE_KEYS.proformas, proformaInvoices);
+  }, [isDataLoaded, proformaInvoices]);
+
+  useEffect(() => {
+    if (!isDataLoaded || !isLoadedRef.current) return;
+    try {
+      localStorage.setItem(BACKUP_EXTRA_STORAGE_KEYS.officialLetters, JSON.stringify(officialLetters));
+    } catch {}
+    saveKvMirror(BACKUP_EXTRA_STORAGE_KEYS.officialLetters, officialLetters);
+  }, [isDataLoaded, officialLetters]);
+
+  useEffect(() => {
+    if (!isDataLoaded || !isLoadedRef.current) return;
+    try {
+      localStorage.setItem(BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements, JSON.stringify(supplyAgreements));
+    } catch {}
+    saveKvMirror(BACKUP_EXTRA_STORAGE_KEYS.supplyAgreements, supplyAgreements);
+  }, [isDataLoaded, supplyAgreements]);
+
   // Debounced auto-save to SQLite (Desktop) & LocalStorage (Fallback/Cache)
   useEffect(() => {
     // CRITICAL: NEVER persist until initial database loading has completed!
@@ -1167,10 +800,22 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       expenses,
       labourRates,
       labourPayments,
+      vatPurchases,
+      payrollTaxes,
+      taxSettlements,
+      manualVatSales,
+      internalTransfers,
+      pumiceTransactions,
+      proformaInvoices,
+      officialLetters,
+      supplyAgreements,
       auditLogs,
     };
 
     latestDataRef.current = dataToSave;
+
+    // Periodic rolling recovery checkpoint (throttled to every 10 minutes, max 5 retained)
+    saveAutoSnapshot("Auto-checkpoint", dataToSave, { minIntervalMs: 10 * 60 * 1000 });
 
     // Clear previous pending debounced save
     if (saveTimeoutRef.current) {
@@ -1217,6 +862,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     expenses,
     labourRates,
     labourPayments,
+    vatPurchases,
+    payrollTaxes,
+    taxSettlements,
+    manualVatSales,
+    internalTransfers,
+    pumiceTransactions,
+    proformaInvoices,
+    officialLetters,
+    supplyAgreements,
     auditLogs,
   ]);
 
@@ -1341,6 +995,18 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     if (cementStockBags <= low) return "low";
     return "normal";
   }, [cementStockBags, company.cement_low_threshold, company.cement_critical_threshold]);
+
+  // 1b. Pumice Stock Balance & Ledger Summary (Trucks / Trips)
+  const pumiceStockSummary = useMemo<PumiceStockSummary>(
+    () =>
+      computePumiceStockSummary({
+        pumicePurchases,
+        pumiceTransactions,
+        lowThreshold: company.pumice_low_threshold || 0,
+      }),
+    [pumicePurchases, pumiceTransactions, company.pumice_low_threshold]
+  );
+  const pumiceStockTrucks = pumiceStockSummary.balanceTrucks;
 
   // 2. HCB Stock Matrix: key = `${machine_id}|${hcb_type_id}`
   const hcbStockMatrix = useMemo<Record<string, number>>(() => {
@@ -1665,6 +1331,22 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
     });
 
+    // 1b. Pumice Low / Out Stock Alert (when pumice threshold or ledger is configured)
+    if ((company.pumice_low_threshold || 0) > 0 && (pumiceStockSummary.status === "out" || pumiceStockSummary.status === "low")) {
+      alerts.push({
+        id: "alert-pumice-stock",
+        category: "pumice",
+        severity: pumiceStockSummary.status === "out" ? "critical" : "warning",
+        title:
+          pumiceStockSummary.status === "out"
+            ? "Pumice Yard Stock Depleted (0 Trucks)"
+            : `Low Pumice Stock (${pumiceStockSummary.balanceTrucks} Trucks)`,
+        description: `Available pumice (${pumiceStockSummary.balanceTrucks} trucks) is at or below alert threshold (${company.pumice_low_threshold} trucks).`,
+        actionLabel: "Record Pumice Purchase",
+        route: "/pumice-purchase",
+      });
+    }
+
     // 2. Low HCB Block Stock Alerts
     hcbTypes.forEach((t) => {
       const stock = getHcbStock(undefined, t.id);
@@ -1777,6 +1459,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     cementStockBags,
     company.cement_critical_threshold,
     company.cement_low_threshold,
+    company.pumice_low_threshold,
+    pumiceStockSummary,
     machines,
     getCementStock,
     hcbTypes,
@@ -1798,13 +1482,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
   const cashToday = useMemo(() => {
     return payments
-      .filter((p) => p.date === today && p.method === "Cash")
+      .filter((p) => p.date === today && isCashPaymentMethod(p.method))
       .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
   }, [payments, today]);
 
   const transferToday = useMemo(() => {
     return payments
-      .filter((p) => p.date === today && p.method === "Transfer")
+      .filter((p) => p.date === today && isBankPaymentMethod(p.method))
       .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
   }, [payments, today]);
 
@@ -2091,6 +1775,32 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [productions, addAuditLog]
   );
 
+  const deleteProductionsBulk = useCallback(
+    (ids: string[]): boolean => {
+      const targetIds = Array.from(new Set(ids.filter(Boolean)));
+      if (targetIds.length === 0) return false;
+      const idSet = new Set(targetIds);
+      const matched = productions.filter((p) => idSet.has(p.id));
+      if (matched.length === 0) return false;
+
+      const matchedSet = new Set(matched.map((p) => p.id));
+      const totalGoodBlocks = matched.reduce((sum, p) => sum + (Number(p.good_blocks) || 0), 0);
+
+      setCementTransactions((prev) => prev.filter((tx) => !tx.ref_id || !matchedSet.has(tx.ref_id)));
+      setHcbTransactions((prev) => prev.filter((tx) => !tx.ref_id || !matchedSet.has(tx.ref_id)));
+      setProductions((prev) => prev.filter((p) => !matchedSet.has(p.id)));
+
+      addAuditLog(
+        "Bulk Delete Production",
+        "Production",
+        `Deleted ${matched.length} production record(s) (${totalGoodBlocks.toLocaleString()} good blocks) and reversed stock ledgers`
+      );
+      notifySuccess(`Deleted ${matched.length} production record${matched.length === 1 ? "" : "s"}. Cement & HCB stock reversed.`);
+      return true;
+    },
+    [productions, addAuditLog]
+  );
+
   // PRE-STOCK & OPENING INVENTORY LEFTOVER:
   const addHcbPreStock = useCallback(
     (params: {
@@ -2125,6 +1835,185 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       return true;
     },
     [addAuditLog]
+  );
+
+  const updateManualVatSale = useCallback(
+    (id: string, updates: Partial<ManualVatSaleRecord>): boolean => {
+      let success = false;
+      setManualVatSales((prev) =>
+        prev.map((m) => {
+          if (m.id !== id) return m;
+          success = true;
+          const beforeVat = updates.before_vat_amount !== undefined ? Math.max(0, Number(updates.before_vat_amount) || 0) : m.before_vat_amount;
+          const withVat = updates.with_vat !== undefined ? updates.with_vat : m.with_vat;
+          const vatAmt = withVat ? (updates.vat_amount !== undefined ? Number(updates.vat_amount) : round2(beforeVat * 0.15)) : 0;
+          const withWht = updates.with_wht !== undefined ? updates.with_wht : m.with_wht;
+          const whtAmt = withWht ? (updates.wht_amount !== undefined ? Number(updates.wht_amount) : round2(beforeVat * 0.03)) : 0;
+          const gross = round2(beforeVat + vatAmt);
+          return {
+            ...m,
+            ...updates,
+            customer_name: updates.customer_name !== undefined ? updates.customer_name.trim() : m.customer_name,
+            invoice_no: updates.invoice_no !== undefined ? updates.invoice_no.trim() : m.invoice_no,
+            before_vat_amount: beforeVat,
+            with_vat: withVat,
+            vat_amount: vatAmt,
+            with_wht: withWht,
+            wht_amount: whtAmt,
+            total_amount: gross,
+          };
+        })
+      );
+      if (success) {
+        addAuditLog("Update Manual VAT Sale", "Tax Ledger", `Updated manual VAT sale ${id}`);
+        notifySuccess("Manual VAT sale updated.");
+      }
+      return success;
+    },
+    [addAuditLog]
+  );
+
+  const updateVatPurchase = useCallback(
+    (id: string, updates: Partial<VatPurchaseRecord>): boolean => {
+      const existing = vatPurchases.find((p) => p.id === id);
+      if (!existing) return false;
+
+      const beforeVat =
+        updates.before_vat_amount !== undefined
+          ? Math.max(0, Number(updates.before_vat_amount) || 0)
+          : existing.before_vat_amount;
+      const vatAmt =
+        updates.vat_amount !== undefined
+          ? Number(updates.vat_amount)
+          : round2(beforeVat * 0.15);
+      const withWht =
+        updates.with_wht !== undefined ? updates.with_wht : existing.with_wht;
+      const whtAmt = withWht
+        ? updates.wht_amount !== undefined
+          ? Number(updates.wht_amount)
+          : round2(beforeVat * 0.03)
+        : 0;
+      const totAmt = round2(beforeVat + vatAmt);
+      const netPaid = Math.max(0, round2(totAmt - (withWht ? whtAmt : 0)));
+
+      const nextDate = updates.date !== undefined ? updates.date : existing.date;
+      const nextSupplier =
+        updates.supplier_name !== undefined
+          ? updates.supplier_name.trim()
+          : existing.supplier_name;
+      const nextInvoiceNo =
+        updates.invoice_no !== undefined
+          ? updates.invoice_no.trim()
+          : existing.invoice_no;
+      const nextMaterialOrService =
+        updates.material_or_service !== undefined
+          ? updates.material_or_service.trim()
+          : existing.material_or_service;
+      const nextPaymentMethod =
+        updates.payment_method !== undefined
+          ? updates.payment_method
+          : existing.payment_method || "Cash";
+      const nextNotes =
+        updates.notes !== undefined ? updates.notes.trim() : existing.notes;
+
+      const nextIsExpense =
+        updates.is_expense !== undefined
+          ? Boolean(updates.is_expense)
+          : Boolean(existing.is_expense);
+      const rawExpenseType =
+        updates.expense_type !== undefined
+          ? updates.expense_type
+          : existing.expense_type;
+      const nextExpenseType: ExpenseRecord["expense_type"] =
+        rawExpenseType && rawExpenseType !== "% of VAT"
+          ? rawExpenseType
+          : "Other";
+      const nextExpenseDesc =
+        updates.expense_description !== undefined
+          ? updates.expense_description.trim() || nextMaterialOrService
+          : (existing.expense_description || "").trim() || nextMaterialOrService;
+
+      let nextLinkedPurchaseExpenseId = existing.linked_purchase_expense_id;
+      const existingPurchaseExp = nextLinkedPurchaseExpenseId
+        ? expenses.find((e) => e.id === nextLinkedPurchaseExpenseId)
+        : undefined;
+
+      if (nextIsExpense && netPaid > 0) {
+        if (existingPurchaseExp) {
+          setExpenses((prev) =>
+            prev.map((e) =>
+              e.id === existingPurchaseExp.id
+                ? {
+                    ...e,
+                    date: nextDate,
+                    expense_type: nextExpenseType,
+                    title: nextExpenseDesc,
+                    price: netPaid,
+                    paid_to: nextSupplier,
+                    payment_method: nextPaymentMethod,
+                    receipt_no: nextInvoiceNo || undefined,
+                    notes: nextNotes || undefined,
+                    linked_vat_purchase_id: id,
+                  }
+                : e
+            )
+          );
+        } else {
+          nextLinkedPurchaseExpenseId =
+            "exp-" + Math.random().toString(36).substring(2, 9);
+          const newPurchaseExp: ExpenseRecord = {
+            id: nextLinkedPurchaseExpenseId,
+            date: nextDate,
+            expense_type: nextExpenseType,
+            title: nextExpenseDesc,
+            price: netPaid,
+            paid_to: nextSupplier,
+            payment_method: nextPaymentMethod,
+            receipt_no: nextInvoiceNo || undefined,
+            notes: nextNotes || undefined,
+            linked_vat_purchase_id: id,
+            created_at: new Date().toISOString(),
+          };
+          setExpenses((prev) => [newPurchaseExp, ...prev]);
+        }
+      } else if (existing.linked_purchase_expense_id) {
+        const expIdToRemove = existing.linked_purchase_expense_id;
+        setExpenses((prev) => prev.filter((e) => e.id !== expIdToRemove));
+        nextLinkedPurchaseExpenseId = undefined;
+      } else {
+        nextLinkedPurchaseExpenseId = undefined;
+      }
+
+      setVatPurchases((prev) =>
+        prev.map((p) => {
+          if (p.id !== id) return p;
+          return {
+            ...p,
+            ...updates,
+            date: nextDate,
+            supplier_name: nextSupplier,
+            invoice_no: nextInvoiceNo,
+            material_or_service: nextMaterialOrService,
+            before_vat_amount: beforeVat,
+            vat_amount: vatAmt,
+            with_wht: withWht,
+            wht_amount: whtAmt,
+            total_amount: totAmt,
+            payment_method: nextPaymentMethod,
+            notes: nextNotes,
+            is_expense: nextIsExpense,
+            expense_type: nextIsExpense ? nextExpenseType : undefined,
+            expense_description: nextIsExpense ? nextExpenseDesc : undefined,
+            linked_purchase_expense_id: nextLinkedPurchaseExpenseId,
+          };
+        })
+      );
+
+      addAuditLog("Update VAT Purchase", "Tax Ledger", `Updated VAT purchase ${id}`);
+      notifySuccess("VAT purchase updated.");
+      return true;
+    },
+    [vatPurchases, expenses, addAuditLog]
   );
 
   const deleteHcbPreStock = useCallback(
@@ -2198,7 +2087,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     (
       input: Omit<SaleRecord, "id" | "created_at" | "total_price">,
       initialPayment = 0,
-      paymentMethod: "Cash" | "Transfer" = "Cash"
+      paymentMethod: PaymentMethod = "Cash"
     ): boolean => {
       const rawItems =
         input.items && input.items.length > 0
@@ -2250,13 +2139,17 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
 
       const qty = resolvedItems.reduce((sum, it) => sum + it.quantity, 0);
-      const totalPrice = resolvedItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const grossTotal = resolvedItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const withVat = Boolean(input.with_vat);
+      const withWht = Boolean(withVat && input.with_wht);
+      const taxBreakdown = calculateSaleTaxBreakdown(grossTotal, withVat, withWht);
+      const totalPrice = taxBreakdown.netTotal;
       const primaryHcbTypeId = resolvedItems[0].hcb_type_id;
       const unitPrice =
         resolvedItems.length === 1
           ? resolvedItems[0].unit_price
           : qty > 0
-          ? Math.round((totalPrice / qty) * 100) / 100
+          ? Math.round((grossTotal / qty) * 100) / 100
           : resolvedItems[0].unit_price;
       const id = "sale-" + Math.random().toString(36).substring(2, 9);
 
@@ -2303,11 +2196,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
 
       const resolvedInvoiceNo =
-        (input.invoice_no || "").trim() ||
+        toGdnDocumentNumber((input.invoice_no || "").trim()) ||
         getNextCustomerInvoiceNumber(
-          sales.map((s) => s.invoice_no),
+          [
+            ...sales.map((s) => s.invoice_no),
+            ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+          ],
           canonicalCustomerName || input.customer_name,
-          3
+          3,
+          customers
         );
 
       const newSale: SaleRecord = {
@@ -2323,9 +2220,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         items: resolvedItems,
         id,
         total_price: totalPrice,
-        with_vat: Boolean(input.with_vat),
-        with_wht: false,
-        wht_amount: 0,
+        with_vat: withVat,
+        has_tax_attachment: withVat ? input.has_tax_attachment !== false : undefined,
+        with_wht: Boolean(withVat && withWht && taxBreakdown.whtAmount > 0),
+        wht_amount: taxBreakdown.whtAmount,
         created_at: new Date().toISOString(),
       };
 
@@ -2380,7 +2278,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addPaymentToSale = useCallback(
-    (saleId: string, amount: number, method: "Cash" | "Transfer", refNo?: string, date?: string, note?: string): boolean => {
+    (saleId: string, amount: number, method: PaymentMethod, refNo?: string, date?: string, note?: string): boolean => {
       const sale = sales.find((s) => s.id === saleId);
       if (!sale) return false;
       const numAmount = Number(amount) || 0;
@@ -2415,8 +2313,271 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [sales, payments, getSalePaymentSummary, addAuditLog]
   );
 
+  const updateCustomerPayment = useCallback(
+    (
+      id: string,
+      updates: {
+        date: string;
+        amount: number;
+        method: PaymentMethod;
+        reference_number?: string;
+        note?: string;
+      }
+    ): boolean => {
+      const existing = payments.find((p) => p.id === id);
+      if (!existing) {
+        notifyError("Customer receipt record not found.");
+        return false;
+      }
+      const nextAmount = Math.round((Number(updates.amount) || 0) * 100) / 100;
+      if (nextAmount <= 0) {
+        notifyError("Receipt amount must be greater than 0.");
+        return false;
+      }
+
+      const nextMethod = (updates.method || "").trim() || existing.method || "Cash";
+      const nextRef = updates.reference_number?.trim() || undefined;
+      const updatedPayment: CustomerPayment = {
+        ...existing,
+        date: updates.date || existing.date,
+        amount: nextAmount,
+        method: nextMethod,
+        reference_number: nextRef,
+        reference_no: nextRef,
+        note: updates.note?.trim() || undefined,
+      };
+
+      const nextPayments = payments.map((p) => (p.id === id ? updatedPayment : p));
+      setPayments(nextPayments);
+
+      // Sync linked OrderDispatch paid_amount if tied to an order dispatch sale
+      const totalPaidForSale = Math.round(
+        nextPayments
+          .filter((p) => p.sale_id === existing.sale_id)
+          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100
+      ) / 100;
+      setOrders((prev) =>
+        prev.map((ord) => {
+          if (!ord.dispatches?.some((d) => d.created_sale_id === existing.sale_id)) return ord;
+          return {
+            ...ord,
+            dispatches: ord.dispatches.map((d) =>
+              d.created_sale_id === existing.sale_id
+                ? { ...d, paid_amount: totalPaidForSale, payment_method: nextMethod }
+                : d
+            ),
+          };
+        })
+      );
+
+      const sale = sales.find((s) => s.id === existing.sale_id);
+      addAuditLog(
+        "Edit Customer Receipt",
+        "Finance",
+        `Updated receipt ${nextRef || id} (${sale?.customer_name || existing.sale_id}): Br ${nextAmount.toLocaleString()} via ${nextMethod}`
+      );
+      notifySuccess("Customer receipt updated.");
+      return true;
+    },
+    [payments, sales, addAuditLog]
+  );
+
+  const updateCustomerPaymentGroup = useCallback(
+    (
+      ids: string[],
+      updates: {
+        date: string;
+        amount: number;
+        method: PaymentMethod;
+        reference_number?: string;
+        note?: string;
+      }
+    ): boolean => {
+      const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+      if (uniqueIds.length === 0) return false;
+      if (uniqueIds.length === 1) {
+        return updateCustomerPayment(uniqueIds[0], updates);
+      }
+
+      const idSet = new Set(uniqueIds);
+      const targetPayments = payments.filter((p) => idSet.has(p.id));
+      if (targetPayments.length === 0) {
+        notifyError("Customer receipt records not found.");
+        return false;
+      }
+
+      const nextAmount = round2(Number(updates.amount) || 0);
+      if (nextAmount <= 0) {
+        notifyError("Receipt amount must be greater than 0.");
+        return false;
+      }
+
+      const saleById = new Map<string, SaleRecord>();
+      for (const s of sales) saleById.set(s.id, s);
+
+      const orderedTargets = [...targetPayments].sort((a, b) => {
+        const sa = saleById.get(a.sale_id);
+        const sb = saleById.get(b.sale_id);
+        const dCmp = (sa?.date || "").localeCompare(sb?.date || "");
+        if (dCmp !== 0) return dCmp;
+        return a.id.localeCompare(b.id);
+      });
+
+      const currentGroupTotal = round2(
+        orderedTargets.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+      );
+      const sharedBatchId =
+        orderedTargets.find((p) => p.batch_id)?.batch_id ||
+        "pbatch-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7);
+      const nextMethod = (updates.method || "").trim() || orderedTargets[0].method || "Cash";
+      const nextRef = updates.reference_number?.trim() || undefined;
+      const nextDate = updates.date || orderedTargets[0].date;
+      const nextNote = updates.note?.trim() || undefined;
+
+      const updatedById = new Map<string, CustomerPayment>();
+      if (Math.abs(nextAmount - currentGroupTotal) <= 0.009) {
+        for (const p of orderedTargets) {
+          updatedById.set(p.id, {
+            ...p,
+            batch_id: sharedBatchId,
+            date: nextDate,
+            method: nextMethod,
+            reference_number: nextRef,
+            reference_no: nextRef,
+            note: nextNote,
+          });
+        }
+      } else {
+        let remaining = nextAmount;
+        for (let i = 0; i < orderedTargets.length; i++) {
+          const p = orderedTargets[i];
+          if (remaining <= 0) continue;
+          const isLast = i === orderedTargets.length - 1;
+          let alloc = remaining;
+          if (!isLast) {
+            const sale = saleById.get(p.sale_id);
+            const otherPaid = payments
+              .filter((op) => op.sale_id === p.sale_id && !idSet.has(op.id))
+              .reduce((s, op) => s + (Number(op.amount) || 0), 0);
+            const saleTotal = Number(sale?.total_price) || 0;
+            const cap =
+              saleTotal > 0
+                ? Math.max(0, round2(saleTotal - otherPaid))
+                : Number(p.amount) || 0;
+            alloc = Math.min(remaining, cap);
+          }
+          alloc = round2(alloc);
+          if (alloc > 0) {
+            updatedById.set(p.id, {
+              ...p,
+              batch_id: sharedBatchId,
+              date: nextDate,
+              amount: alloc,
+              method: nextMethod,
+              reference_number: nextRef,
+              reference_no: nextRef,
+              note: nextNote,
+            });
+            remaining = round2(remaining - alloc);
+          }
+        }
+      }
+
+      const nextPayments: CustomerPayment[] = [];
+      for (const p of payments) {
+        if (!idSet.has(p.id)) {
+          nextPayments.push(p);
+        } else {
+          const replacement = updatedById.get(p.id);
+          if (replacement) nextPayments.push(replacement);
+        }
+      }
+      setPayments(nextPayments);
+
+      const affectedSaleIds = new Set(orderedTargets.map((p) => p.sale_id).filter(Boolean));
+      const saleTotals = new Map<string, number>();
+      affectedSaleIds.forEach((sid) => {
+        const sum = round2(
+          nextPayments
+            .filter((p) => p.sale_id === sid)
+            .reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
+        );
+        saleTotals.set(sid, sum);
+      });
+
+      setOrders((prev) =>
+        prev.map((ord) => {
+          if (!ord.dispatches?.some((d) => d.created_sale_id && affectedSaleIds.has(d.created_sale_id))) {
+            return ord;
+          }
+          return {
+            ...ord,
+            dispatches: ord.dispatches.map((d) =>
+              d.created_sale_id && affectedSaleIds.has(d.created_sale_id)
+                ? {
+                    ...d,
+                    paid_amount: saleTotals.get(d.created_sale_id) ?? 0,
+                    payment_method: nextMethod,
+                  }
+                : d
+            ),
+          };
+        })
+      );
+
+      const firstSale = saleById.get(orderedTargets[0].sale_id);
+      addAuditLog(
+        "Edit Customer Receipt",
+        "Finance",
+        `Updated bulk receipt ${nextRef || sharedBatchId} (${firstSale?.customer_name || "Customer"}): Br ${nextAmount.toLocaleString()} via ${nextMethod}`
+      );
+      notifySuccess("Customer receipt updated.");
+      return true;
+    },
+    [payments, sales, updateCustomerPayment, addAuditLog]
+  );
+
+  const deleteCustomerPayment = useCallback(
+    (id: string): boolean => {
+      const existing = payments.find((p) => p.id === id);
+      if (!existing) return false;
+
+      const nextPayments = payments.filter((p) => p.id !== id);
+      setPayments(nextPayments);
+
+      const totalPaidForSale = Math.round(
+        nextPayments
+          .filter((p) => p.sale_id === existing.sale_id)
+          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100
+      ) / 100;
+      setOrders((prev) =>
+        prev.map((ord) => {
+          if (!ord.dispatches?.some((d) => d.created_sale_id === existing.sale_id)) return ord;
+          return {
+            ...ord,
+            dispatches: ord.dispatches.map((d) =>
+              d.created_sale_id === existing.sale_id
+                ? { ...d, paid_amount: totalPaidForSale }
+                : d
+            ),
+          };
+        })
+      );
+
+      const sale = sales.find((s) => s.id === existing.sale_id);
+      addAuditLog(
+        "Delete Customer Receipt",
+        "Finance",
+        `Deleted receipt ${existing.reference_number || existing.reference_no || id} (${sale?.customer_name || existing.sale_id}, Br ${existing.amount})`
+      );
+      notifySuccess("Customer receipt deleted.");
+      return true;
+    },
+    [payments, sales, addAuditLog]
+  );
+
   const recordCustomerAccountPayment = useCallback(
-    (customerId: string, amount: number, method: "Cash" | "Transfer", date: string, note?: string, refNo?: string): boolean => {
+    (customerId: string, amount: number, method: PaymentMethod, date: string, note?: string, refNo?: string): boolean => {
       const numAmount = Number(amount) || 0;
       if (numAmount <= 0) {
         notifyError("Payment amount must be greater than zero.");
@@ -2433,6 +2594,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       const paymentDate = date || todayISO();
       const baseRef = (refNo || "").trim() || getNextReceiptCode(payments);
+      const nowIso = new Date().toISOString();
+      const batchId = "pbatch-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7);
 
       if (customerSales.length === 0) {
         const dummySaleId = "sale-adv-" + Math.random().toString(36).substring(2, 9);
@@ -2451,17 +2614,18 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           loading_status: "Not Loaded by Labour",
           site_delivery: false,
           notes: "Customer Account Advance Deposit",
-          created_at: new Date().toISOString(),
+          created_at: nowIso,
         };
         const payment: CustomerPayment = {
           id: "pay-cust-" + Math.random().toString(36).substring(2, 9),
           sale_id: dummySaleId,
+          batch_id: batchId,
           amount: numAmount,
           method,
           reference_number: baseRef,
           date: paymentDate,
           note: note || `Account payment received`,
-          created_at: new Date().toISOString(),
+          created_at: nowIso,
         };
         setSales((prev) => [dummySale, ...prev]);
         setPayments((prev) => [payment, ...prev]);
@@ -2480,12 +2644,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             newPayments.push({
               id: "pay-cust-" + Math.random().toString(36).substring(2, 9),
               sale_id: s.id,
+              batch_id: batchId,
               amount: alloc,
               method,
               reference_number: baseRef,
               date: paymentDate,
               note: note || `Customer account payment (${cust?.name || s.customer_name})`,
-              created_at: new Date().toISOString(),
+              created_at: nowIso,
             });
             remainingToAllocate -= alloc;
           }
@@ -2496,12 +2661,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           newPayments.push({
             id: "pay-cust-" + Math.random().toString(36).substring(2, 9),
             sale_id: fallbackSaleId,
+            batch_id: batchId,
             amount: remainingToAllocate,
             method,
             reference_number: baseRef,
             date: paymentDate,
             note: note || `Customer account payment (${cust?.name || "Advance"})`,
-            created_at: new Date().toISOString(),
+            created_at: nowIso,
           });
         }
 
@@ -2607,11 +2773,147 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [sales, addAuditLog]
   );
 
+  const deleteSalesBulk = useCallback(
+    (targets: Array<{ saleId?: string; orderId?: string; dispatchId?: string }>): boolean => {
+      if (!targets || targets.length === 0) return false;
+
+      const saleIdsToRemove = new Set<string>();
+      const saleInvoicesToRemove = new Set<string>();
+      const dispatchIdsToRemove = new Set<string>();
+
+      for (const t of targets) {
+        if (t.saleId) {
+          const found = sales.find((s) => s.id === t.saleId);
+          if (found) {
+            saleIdsToRemove.add(found.id);
+            if (found.invoice_no) saleInvoicesToRemove.add(found.invoice_no);
+          }
+        }
+        if (t.orderId && t.dispatchId) {
+          dispatchIdsToRemove.add(t.dispatchId);
+          const ord = orders.find((o) => o.id === t.orderId);
+          const disp = ord?.dispatches?.find((d) => d.id === t.dispatchId);
+          if (disp?.created_sale_id) saleIdsToRemove.add(disp.created_sale_id);
+          if (disp?.sale_invoice_no) {
+            saleInvoicesToRemove.add(disp.sale_invoice_no);
+            const matchedByInv = sales.find((s) => s.invoice_no === disp.sale_invoice_no);
+            if (matchedByInv) saleIdsToRemove.add(matchedByInv.id);
+          }
+        }
+      }
+
+      if (saleIdsToRemove.size === 0 && dispatchIdsToRemove.size === 0) return false;
+
+      const deletedSales = sales.filter((s) => saleIdsToRemove.has(s.id));
+      const totalBlocksRestored = deletedSales.reduce((sum, s) => sum + (Number(s.quantity) || 0), 0);
+
+      setHcbTransactions((prev) =>
+        prev.filter((tx) => !tx.ref_id || (!saleIdsToRemove.has(tx.ref_id) && !dispatchIdsToRemove.has(tx.ref_id)))
+      );
+      setPayments((prev) => prev.filter((p) => !saleIdsToRemove.has(p.sale_id)));
+      setSales((prev) => prev.filter((s) => !saleIdsToRemove.has(s.id)));
+
+      setOrders((prev) =>
+        prev.map((ord) => {
+          const matchedDispatches = (ord.dispatches || []).filter(
+            (d) =>
+              dispatchIdsToRemove.has(d.id) ||
+              (d.created_sale_id && saleIdsToRemove.has(d.created_sale_id)) ||
+              Boolean(d.sale_invoice_no && saleInvoicesToRemove.has(d.sale_invoice_no))
+          );
+
+          if (matchedDispatches.length > 0) {
+            const removedDispIds = new Set(matchedDispatches.map((d) => d.id));
+            const newDispatches = sortDispatchesAsc(
+              (ord.dispatches || []).filter((d) => !removedDispIds.has(d.id))
+            );
+            const sumTypeDispatched = (hcbId: string) =>
+              newDispatches.reduce((sum, d) => {
+                const lines =
+                  d.items && d.items.length > 0
+                    ? d.items
+                    : [{ hcb_type_id: d.hcb_type_id || ord.hcb_type_id, quantity: d.quantity }];
+                return (
+                  sum +
+                  lines
+                    .filter((li) => li.hcb_type_id === hcbId)
+                    .reduce((s2, li) => s2 + (Number(li.quantity) || 0), 0)
+                );
+              }, 0);
+
+            const updatedItems = ord.items?.map((item) => ({
+              ...item,
+              dispatched_quantity: sumTypeDispatched(item.hcb_type_id),
+            }));
+            const newDispatchedQty = updatedItems
+              ? updatedItems.reduce((sum, it) => sum + (it.dispatched_quantity || 0), 0)
+              : newDispatches.reduce((sum, d) => sum + (Number(d.quantity) || 0), 0);
+
+            const isFullyDelivered = updatedItems
+              ? updatedItems.every((it) => (it.dispatched_quantity || 0) >= it.quantity)
+              : newDispatchedQty >= ord.quantity;
+            const nextStatus: OrderStatus =
+              ord.status === "cancelled"
+                ? "cancelled"
+                : isFullyDelivered
+                ? "delivered"
+                : newDispatchedQty > 0
+                ? "partially_dispatched"
+                : "confirmed";
+
+            const lastRemainingInvoice =
+              newDispatches.length > 0
+                ? newDispatches[newDispatches.length - 1].sale_invoice_no
+                : undefined;
+
+            return {
+              ...ord,
+              items: updatedItems,
+              dispatched_quantity: newDispatchedQty,
+              dispatches: newDispatches,
+              status: nextStatus,
+              sale_invoice_no:
+                ord.sale_invoice_no && saleInvoicesToRemove.has(ord.sale_invoice_no)
+                  ? lastRemainingInvoice
+                  : ord.sale_invoice_no,
+              created_sale_id:
+                ord.created_sale_id && saleIdsToRemove.has(ord.created_sale_id)
+                  ? undefined
+                  : ord.created_sale_id,
+            };
+          }
+
+          if (
+            (ord.created_sale_id && saleIdsToRemove.has(ord.created_sale_id)) ||
+            (ord.sale_invoice_no && saleInvoicesToRemove.has(ord.sale_invoice_no))
+          ) {
+            return {
+              ...ord,
+              created_sale_id: undefined,
+              sale_invoice_no: undefined,
+            };
+          }
+          return ord;
+        })
+      );
+
+      const count = Math.max(deletedSales.length, dispatchIdsToRemove.size);
+      addAuditLog(
+        "Bulk Delete Sales",
+        "Sales",
+        `Deleted ${count} sales invoice(s) and restored ${totalBlocksRestored.toLocaleString()} blocks to stock`
+      );
+      notifySuccess(`Deleted ${count} sales invoice${count === 1 ? "" : "s"}. Stock & payments reversed.`);
+      return true;
+    },
+    [sales, orders, addAuditLog]
+  );
+
   const updateSale = useCallback(
     (
       id: string,
       input: Partial<Omit<SaleRecord, "id" | "created_at">>,
-      paymentConfig?: { payment_status?: "full" | "partial" | "unpaid"; paid_amount?: number; payment_method?: "Cash" | "Transfer" }
+      paymentConfig?: { payment_status?: "full" | "partial" | "unpaid"; paid_amount?: number; payment_method?: PaymentMethod }
     ): boolean => {
       const existing = sales.find((s) => s.id === id);
       if (!existing) {
@@ -2701,13 +3003,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
 
       const nextQty = nextItems.reduce((sum, it) => sum + it.quantity, 0);
-      const nextTotalPrice = nextItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const nextGrossTotal = nextItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const nextWithVat = input.with_vat !== undefined ? Boolean(input.with_vat) : Boolean(existing.with_vat);
+      const nextWithWht =
+        nextWithVat &&
+        (input.with_wht !== undefined ? Boolean(input.with_wht) : Boolean(existing.with_wht));
+      const nextTaxBreakdown = calculateSaleTaxBreakdown(nextGrossTotal, nextWithVat, nextWithWht);
+      const nextTotalPrice = nextTaxBreakdown.netTotal;
       const nextHcbTypeId = nextItems[0].hcb_type_id;
       const nextUnitPrice =
         nextItems.length === 1
           ? nextItems[0].unit_price
           : nextQty > 0
-          ? Math.round((nextTotalPrice / nextQty) * 100) / 100
+          ? Math.round((nextGrossTotal / nextQty) * 100) / 100
           : nextItems[0].unit_price;
       const nextDate = input.date ?? existing.date;
       const nextInvoiceNo = (input.invoice_no ?? existing.invoice_no).trim() || existing.invoice_no;
@@ -2759,6 +3067,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       const nextFsNo =
         input.fs_no !== undefined ? input.fs_no.trim() || undefined : existing.fs_no;
+      const nextHasTaxAttachment = nextWithVat
+        ? input.has_tax_attachment !== undefined
+          ? Boolean(input.has_tax_attachment)
+          : existing.has_tax_attachment !== false
+        : undefined;
 
       const updatedSale: SaleRecord = {
         ...existing,
@@ -2775,7 +3088,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         unit_price: nextUnitPrice,
         items: nextItems,
         total_price: nextTotalPrice,
-        with_vat: input.with_vat !== undefined ? Boolean(input.with_vat) : Boolean(existing.with_vat),
+        with_vat: nextWithVat,
+        has_tax_attachment: nextHasTaxAttachment,
+        with_wht: Boolean(nextWithVat && nextWithWht && nextTaxBreakdown.whtAmount > 0),
+        wht_amount: nextTaxBreakdown.whtAmount,
       };
 
       setSales((prev) => prev.map((s) => (s.id === id ? updatedSale : s)));
@@ -2852,6 +3168,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
                     })),
                     unit_price: nextUnitPrice,
                     with_vat: Boolean(updatedSale.with_vat),
+                    has_tax_attachment: updatedSale.has_tax_attachment,
+                    with_wht: Boolean(updatedSale.with_wht),
+                    wht_amount: Number(updatedSale.wht_amount) || 0,
                     truck_plate: updatedSale.truck_plate,
                     driver_name: updatedSale.driver_name,
                     dispatcher_name: updatedSale.dispatcher_name,
@@ -2906,6 +3225,275 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [sales, customers, getHcbStock, hcbTypes, addAuditLog]
   );
 
+  const convertDeliveryInvoicesToTaxSales = useCallback(
+    (input: {
+      targets: Array<{ saleId?: string; orderId?: string; dispatchId?: string }>;
+      fs_no?: string;
+      tax_invoice_date: string;
+      with_vat?: boolean;
+      with_wht: boolean;
+      vat_pricing_mode: VatPricingConversionMode;
+      customer_tin?: string;
+    }): boolean => {
+      if (!input.targets || input.targets.length === 0) {
+        notifyError("Please select at least one delivery invoice to convert.");
+        return false;
+      }
+
+      const cleanTaxDate = (input.tax_invoice_date || "").trim() || todayISO();
+      const cleanFsNo = input.fs_no?.trim() || undefined;
+      const cleanTin = input.customer_tin?.trim() || undefined;
+      const withVat = input.with_vat !== undefined ? Boolean(input.with_vat) : true;
+
+      const resolvedSalesById = new Map<string, SaleRecord>();
+      const newlyLinkedSales: SaleRecord[] = [];
+      const newlyLinkedPayments: CustomerPayment[] = [];
+      const newlyLinkedDispatchMap = new Map<string, string>(); // dispatchId -> saleId
+
+      for (const target of input.targets) {
+        if (target.saleId) {
+          const foundSale = sales.find((s) => s.id === target.saleId);
+          if (foundSale && !resolvedSalesById.has(foundSale.id)) {
+            resolvedSalesById.set(foundSale.id, foundSale);
+            continue;
+          }
+        }
+        if (target.orderId && target.dispatchId) {
+          const ord = orders.find((o) => o.id === target.orderId);
+          const disp = ord?.dispatches?.find((d) => d.id === target.dispatchId);
+          if (!ord || !disp) continue;
+
+          const matchedSale = sales.find(
+            (s) =>
+              (disp.created_sale_id && s.id === disp.created_sale_id) ||
+              Boolean(disp.sale_invoice_no && s.invoice_no === disp.sale_invoice_no)
+          );
+          if (matchedSale) {
+            if (!resolvedSalesById.has(matchedSale.id)) {
+              resolvedSalesById.set(matchedSale.id, matchedSale);
+            }
+            continue;
+          }
+
+          // Legacy standalone dispatch without a SaleRecord: materialize a linked SaleRecord (no duplicate stock tx)
+          const dispLines =
+            disp.items && disp.items.length > 0
+              ? disp.items.map((li) => ({
+                  hcb_type_id: li.hcb_type_id || ord.hcb_type_id,
+                  quantity: Number(li.quantity) || 0,
+                  unit_price: Number(li.unit_price ?? disp.unit_price ?? ord.unit_price) || 34,
+                  machine_id: li.machine_id || disp.machine_id,
+                }))
+              : [
+                  {
+                    hcb_type_id: disp.hcb_type_id || ord.hcb_type_id,
+                    quantity: Number(disp.quantity) || 0,
+                    unit_price: Number(disp.unit_price ?? ord.unit_price) || 34,
+                    machine_id: disp.machine_id,
+                  },
+                ];
+          const tripQty = dispLines.reduce((sum, li) => sum + li.quantity, 0) || Number(disp.quantity) || 0;
+          const tripGross = dispLines.reduce((sum, li) => sum + li.quantity * li.unit_price, 0);
+          const avgPrice =
+            dispLines.length === 1
+              ? dispLines[0].unit_price
+              : tripQty > 0
+              ? Math.round((tripGross / tripQty) * 100) / 100
+              : Number(disp.unit_price ?? ord.unit_price) || 34;
+
+          const newSaleId = "sale-dsp-" + Math.random().toString(36).substring(2, 9);
+          const invNo =
+            toGdnDocumentNumber(disp.sale_invoice_no) ||
+            `${getNextCustomerInvoiceNumber(
+              [
+                ...sales.map((s) => s.invoice_no),
+                ...newlyLinkedSales.map((s) => s.invoice_no),
+                ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+              ],
+              ord.customer_name,
+              3,
+              customers
+            )}`;
+          const dispVat = Boolean(disp.with_vat ?? ord.with_vat);
+          const dispWhtReq = Boolean(dispVat && (disp.with_wht ?? ord.with_wht));
+          const dispTb = calculateSaleTaxBreakdown(tripGross, dispVat, dispWhtReq);
+
+          const materializedSale: SaleRecord = {
+            id: newSaleId,
+            invoice_no: invNo,
+            fs_no: disp.fs_no,
+            date: disp.date,
+            customer_id: ord.customer_id,
+            customer_name: ord.customer_name,
+            customer_phone: ord.customer_phone,
+            customer_tin: ord.customer_tin,
+            machine_id: disp.machine_id,
+            hcb_type_id: dispLines[0]?.hcb_type_id || ord.hcb_type_id,
+            quantity: tripQty,
+            unit_price: avgPrice,
+            items: dispLines,
+            with_vat: dispVat,
+            with_wht: Boolean(dispVat && dispWhtReq && dispTb.whtAmount > 0),
+            wht_amount: dispTb.whtAmount,
+            total_price: dispTb.netTotal,
+            loading_status: disp.loading_status || "Not Loaded by Labour",
+            loaded_by: disp.loaded_by,
+            driver_name: disp.driver_name,
+            truck_plate: disp.truck_plate,
+            dispatcher_name: disp.dispatcher_name || "Rozi",
+            site_delivery: disp.site_delivery,
+            delivery_location: disp.delivery_location || ord.delivery_location,
+            notes: disp.notes || `Trip #${disp.trip_number || 1} for Order ${ord.order_number}`,
+            created_at: disp.created_at || new Date().toISOString(),
+          };
+          resolvedSalesById.set(newSaleId, materializedSale);
+          newlyLinkedSales.push(materializedSale);
+          newlyLinkedDispatchMap.set(disp.id, newSaleId);
+
+          if ((Number(disp.paid_amount) || 0) > 0) {
+            newlyLinkedPayments.push({
+              id: "pay-dsp-" + Math.random().toString(36).substring(2, 9),
+              sale_id: newSaleId,
+              amount: Number(disp.paid_amount) || 0,
+              method: disp.payment_method || ord.payment_method || "Cash",
+              reference_number: getNextReceiptCode([...payments, ...newlyLinkedPayments]),
+              date: disp.date,
+              note: `Payment for Order ${ord.order_number} Trip #${disp.trip_number || 1}`,
+              created_at: disp.created_at || new Date().toISOString(),
+            });
+          }
+        }
+      }
+
+      const allTargetSales = Array.from(resolvedSalesById.values());
+      const targetSales = allTargetSales.filter((s) => Boolean(s.with_vat));
+      if (targetSales.length === 0) {
+        notifyError("Bulk Tax Changer only applies to sales sold with Inc. VAT.");
+        return false;
+      }
+
+      const plan = computeBulkDeliveryTaxPlan({
+        sales: targetSales,
+        withVat,
+        withWht: Boolean(withVat && input.with_wht),
+        pricingMode: "included",
+      });
+
+      const taxBatchId =
+        targetSales.length > 1
+          ? "vbatch-" + Math.random().toString(36).substring(2, 9)
+          : undefined;
+
+      const allocBySaleId = new Map(plan.allocations.map((a) => [a.saleId, a]));
+      const updatedSaleMap = new Map<string, SaleRecord>();
+
+      for (const s of targetSales) {
+        const alloc = allocBySaleId.get(s.id);
+        if (!alloc) continue;
+        const effectiveWithWht = Boolean(
+          withVat && input.with_wht && plan.whtAmount > 0 && alloc.allocatedWht > 0
+        );
+        const updated: SaleRecord = {
+          ...s,
+          with_vat: withVat,
+          has_tax_attachment: true,
+          with_wht: effectiveWithWht,
+          wht_amount: alloc.allocatedWht,
+          total_price: alloc.newNetTotal,
+          unit_price: alloc.updatedUnitPrice,
+          items: alloc.updatedItems ?? s.items,
+          fs_no: cleanFsNo ?? s.fs_no,
+          tax_invoice_date: cleanTaxDate,
+          tax_batch_id: taxBatchId,
+          customer_tin: cleanTin ?? s.customer_tin,
+        };
+        updatedSaleMap.set(s.id, updated);
+      }
+
+      setSales((prev) => {
+        const mappedExisting = prev.map((s) => updatedSaleMap.get(s.id) || s);
+        if (newlyLinkedSales.length === 0) return mappedExisting;
+        const convertedNew = newlyLinkedSales.map((ns) => updatedSaleMap.get(ns.id) || ns);
+        return [...convertedNew, ...mappedExisting];
+      });
+
+      if (newlyLinkedPayments.length > 0) {
+        setPayments((prev) => [...newlyLinkedPayments, ...prev]);
+      }
+
+      // Sync linked OrderDispatches inside orders
+      setOrders((prev) =>
+        prev.map((ord) => {
+          if (!ord.dispatches || ord.dispatches.length === 0) return ord;
+          let changed = false;
+          const nextDispatches = ord.dispatches.map((d) => {
+            const linkedSaleId = d.created_sale_id || newlyLinkedDispatchMap.get(d.id);
+            const updatedSale = linkedSaleId ? updatedSaleMap.get(linkedSaleId) : undefined;
+            if (!updatedSale) return d;
+            changed = true;
+            return {
+              ...d,
+              created_sale_id: updatedSale.id,
+              sale_invoice_no: updatedSale.invoice_no,
+              fs_no: updatedSale.fs_no,
+              tax_invoice_date: updatedSale.tax_invoice_date,
+              tax_batch_id: updatedSale.tax_batch_id,
+              with_vat: Boolean(updatedSale.with_vat),
+              has_tax_attachment: true,
+              with_wht: Boolean(updatedSale.with_wht),
+              wht_amount: Number(updatedSale.wht_amount) || 0,
+              unit_price: updatedSale.unit_price,
+              items: updatedSale.items
+                ? updatedSale.items.map((it) => ({
+                    hcb_type_id: it.hcb_type_id,
+                    quantity: it.quantity,
+                    machine_id: it.machine_id || d.machine_id,
+                    unit_price: it.unit_price,
+                  }))
+                : d.items,
+            };
+          });
+          return changed ? { ...ord, dispatches: nextDispatches } : ord;
+        })
+      );
+
+      // Enrich customer TIN if entered & missing on customer master record
+      if (cleanTin) {
+        const affectedCustomerIds = new Set(
+          targetSales.map((s) => s.customer_id).filter(Boolean) as string[]
+        );
+        const affectedCustomerKeys = new Set(
+          targetSales.map((s) => normalizeEntityKey(s.customer_name)).filter(Boolean)
+        );
+        setCustomers((prev) =>
+          prev.map((c) => {
+            if (c.tin?.trim()) return c;
+            if (
+              affectedCustomerIds.has(c.id) ||
+              affectedCustomerKeys.has(normalizeEntityKey(c.name))
+            ) {
+              return { ...c, tin: cleanTin };
+            }
+            return c;
+          })
+        );
+      }
+
+      const refList = targetSales.map((s) => toGdnDocumentNumber(s.invoice_no) || s.invoice_no).join(", ");
+      const fsLabel = cleanFsNo ? `FS #${cleanFsNo}` : "VAT Invoice";
+      addAuditLog(
+        "Convert to Tax Sale",
+        "Tax Ledger",
+        `Converted ${targetSales.length} delivery invoice(s) [${refList}] into ${fsLabel} on ${cleanTaxDate}: Gross Br ${plan.grossTotal.toLocaleString()}, VAT Br ${plan.vatAmount.toLocaleString()}${plan.whtAmount > 0 ? `, 3% WHT Br ${plan.whtAmount.toLocaleString()}` : ""}`
+      );
+      notifySuccess(
+        `Posted ${targetSales.length} delivery invoice${targetSales.length > 1 ? "s" : ""} to Tax Ledger${cleanFsNo ? ` (${cleanFsNo})` : ""} — Output VAT: Br ${plan.vatAmount.toLocaleString()}`
+      );
+      return true;
+    },
+    [sales, orders, customers, payments, addAuditLog]
+  );
+
   // CUSTOMER ORDERS & PRICING WORKFLOW
   const createCustomerOrder = useCallback(
     (
@@ -2915,7 +3503,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         with_wht?: boolean;
         owner_notes?: string;
         paid_amount?: number;
-        payment_method?: "Cash" | "Transfer";
+        payment_method?: PaymentMethod;
         items?: Array<{ hcb_type_id: string; quantity: number; unit_price?: number }>;
       }
     ): CustomerOrder => {
@@ -2998,9 +3586,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         : Number(input.quantity) || 0;
       const primaryHcbTypeId = normalizedItems ? normalizedItems[0].hcb_type_id : input.hcb_type_id;
       const primaryUnitPrice = normalizedItems ? normalizedItems[0].unit_price : fallbackRate;
-      const totalPrice = normalizedItems
+      const grossOrderTotal = normalizedItems
         ? normalizedItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0)
         : totalQty * primaryUnitPrice;
+      const orderWithVat = Boolean(input.with_vat);
+      const requestedOrderWht = Boolean(orderWithVat && input.with_wht);
+      const orderTax = calculateSaleTaxBreakdown(grossOrderTotal, orderWithVat, requestedOrderWht);
+      const totalPrice = orderTax.netTotal;
 
       const newOrder: CustomerOrder = {
         ...input,
@@ -3012,8 +3604,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         quantity: totalQty,
         items: normalizedItems,
         unit_price: primaryUnitPrice,
-        with_vat: Boolean(input.with_vat),
-        with_wht: false,
+        with_vat: orderWithVat,
+        with_wht: Boolean(orderWithVat && requestedOrderWht && orderTax.whtAmount > 0),
+        wht_amount: orderTax.whtAmount,
         delivery_fee: 0,
         total_price: totalPrice,
         price_set_by: "Owner / Direct Booking",
@@ -3067,14 +3660,29 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         };
       });
       const dispatchedQty = order.dispatched_quantity || 0;
-      const lockedDispatchedValue = lockedDispatches.reduce(
-        (sum, d) => sum + d.quantity * (d.unit_price ?? previousUnitPrice),
-        0
+      const lockedStats = lockedDispatches.reduce(
+        (acc, d) => {
+          const tripGross =
+            d.items && d.items.length > 0
+              ? d.items.reduce((s, li) => {
+                  const match = order.items?.find((it) => it.hcb_type_id === li.hcb_type_id);
+                  const up = Number(li.unit_price ?? match?.unit_price ?? d.unit_price ?? previousUnitPrice) || 0;
+                  return s + (Number(li.quantity) || 0) * up;
+                }, 0)
+              : d.quantity * (d.unit_price ?? previousUnitPrice);
+          const tb = calculateSaleTaxBreakdown(tripGross, d.with_vat, d.with_wht);
+          return { net: acc.net + tb.netTotal, wht: acc.wht + tb.whtAmount };
+        },
+        { net: 0, wht: 0 }
       );
       const remainingQty = Math.max(0, order.quantity - dispatchedQty);
 
+      const nextWithVat = withVat !== undefined ? Boolean(withVat) : Boolean(order.with_vat);
+      const requestedWithWht =
+        nextWithVat && (withWht !== undefined ? Boolean(withWht) : Boolean(order.with_wht));
+
       let updatedItems = order.items;
-      let totalPrice: number;
+      let remainingGross = 0;
       let primaryUnitPrice = numUnitPrice > 0 ? numUnitPrice : previousUnitPrice;
 
       if (order.items && order.items.length > 0 && itemPrices) {
@@ -3089,18 +3697,27 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
           ...it,
           unit_price: Number(itemPrices[it.hcb_type_id]) || it.unit_price,
         }));
-        const remainingVal = updatedItems.reduce(
+        remainingGross = updatedItems.reduce(
           (sum, it) => sum + Math.max(0, it.quantity - (it.dispatched_quantity || 0)) * it.unit_price,
           0
         );
-        totalPrice = lockedDispatchedValue + remainingVal;
         primaryUnitPrice = updatedItems[0]?.unit_price || primaryUnitPrice;
       } else {
         if (order.items && order.items.length === 1) {
           updatedItems = [{ ...order.items[0], unit_price: primaryUnitPrice }];
         }
-        totalPrice = lockedDispatchedValue + remainingQty * primaryUnitPrice;
+        remainingGross = remainingQty * primaryUnitPrice;
       }
+
+      const remainingTax = calculateSaleTaxBreakdown(remainingGross, nextWithVat, requestedWithWht);
+      const totalPrice =
+        dispatchedQty > 0
+          ? Math.round((lockedStats.net + remainingTax.netTotal) * 100) / 100
+          : remainingTax.netTotal;
+      const totalWht =
+        dispatchedQty > 0
+          ? Math.round((lockedStats.wht + remainingTax.whtAmount) * 100) / 100
+          : remainingTax.whtAmount;
 
       const nextStatus: OrderStatus =
         order.status === "pending_quote" || order.status === "price_set"
@@ -3111,8 +3728,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         ...order,
         items: updatedItems,
         unit_price: primaryUnitPrice,
-        with_vat: withVat !== undefined ? withVat : order.with_vat,
-        with_wht: withWht !== undefined ? withWht : order.with_wht,
+        with_vat: nextWithVat,
+        with_wht: Boolean(nextWithVat && requestedWithWht && (remainingTax.whtAmount > 0 || lockedStats.wht > 0)),
+        wht_amount: totalWht,
         delivery_fee: 0,
         total_price: totalPrice,
         dispatches: lockedDispatches,
@@ -3187,8 +3805,11 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         loaded_by?: string;
         delivery_location?: string;
         fs_no?: string;
+        with_vat?: boolean;
+        with_wht?: boolean;
+        has_tax_attachment?: boolean;
         paid_amount?: number;
-        payment_method?: "Cash" | "Transfer";
+        payment_method?: PaymentMethod;
         notes?: string;
       }
     ): boolean => {
@@ -3314,21 +3935,32 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
 
       const qty = resolvedLines.reduce((sum, it) => sum + it.quantity, 0);
-      const tripTotal = resolvedLines.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const tripGrossTotal = resolvedLines.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const dispWithVat = dispatchData.with_vat !== undefined ? Boolean(dispatchData.with_vat) : Boolean(order.with_vat);
+      const requestedDispWht = Boolean(
+        dispWithVat && (dispatchData.with_wht !== undefined ? dispatchData.with_wht : order.with_wht)
+      );
+      const tripTaxBreakdown = calculateSaleTaxBreakdown(tripGrossTotal, dispWithVat, requestedDispWht);
+      const dispWithWht = Boolean(dispWithVat && requestedDispWht && tripTaxBreakdown.whtAmount > 0);
+      const tripTotal = tripTaxBreakdown.netTotal;
       const primaryLine = resolvedLines[0];
       const avgUnitPrice =
         resolvedLines.length === 1
           ? primaryLine.unit_price
           : qty > 0
-          ? Math.round((tripTotal / qty) * 100) / 100
+          ? Math.round((tripGrossTotal / qty) * 100) / 100
           : primaryLine.unit_price;
 
       const currentDispatches = order.dispatches || [];
       const tripNumber = getNextTripNumber(currentDispatches);
       const tripInvoiceNo = getNextCustomerInvoiceNumber(
-        sales.map((s) => s.invoice_no),
+        [
+          ...sales.map((s) => s.invoice_no),
+          ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+        ],
         order.customer_name,
-        3
+        3,
+        customers
       );
       const tripSaleId = "sale-dsp-" + Math.random().toString(36).substring(2, 9);
       const nowIso = new Date().toISOString();
@@ -3357,7 +3989,14 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         quantity: qty,
         unit_price: avgUnitPrice,
         items: saleItems,
-        with_vat: Boolean(order.with_vat),
+        with_vat: dispWithVat,
+        has_tax_attachment: dispWithVat
+          ? dispatchData.has_tax_attachment !== undefined
+            ? Boolean(dispatchData.has_tax_attachment)
+            : order.has_tax_attachment !== false
+          : undefined,
+        with_wht: dispWithWht,
+        wht_amount: tripTaxBreakdown.whtAmount,
         total_price: tripTotal,
         loading_status: dispatchData.loading_status,
         loaded_by: dispatchData.loaded_by?.trim(),
@@ -3429,7 +4068,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         paid_amount: tripPaidAmount,
         payment_method: dispatchData.payment_method || order.payment_method || "Cash",
         unit_price: avgUnitPrice,
-        with_vat: Boolean(order.with_vat),
+        with_vat: dispWithVat,
+        has_tax_attachment: newSale.has_tax_attachment,
+        with_wht: dispWithWht,
+        wht_amount: tripTaxBreakdown.whtAmount,
         notes: dispatchData.notes?.trim(),
         created_at: nowIso,
       };
@@ -3491,7 +4133,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     },
-    [orders, sales, payments, machines, hcbTypes, getHcbStock, addAuditLog]
+    [orders, sales, payments, customers, machines, hcbTypes, getHcbStock, addAuditLog]
   );
 
   const updateOrderDispatch = useCallback(
@@ -3506,6 +4148,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         items?: Array<{ hcb_type_id: string; quantity: number; machine_id?: string; unit_price?: number }>;
         unit_price?: number;
         with_vat?: boolean;
+        with_wht?: boolean;
+        has_tax_attachment?: boolean;
         sale_invoice_no?: string;
         fs_no?: string;
         truck_plate?: string;
@@ -3518,7 +4162,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         paymentConfig?: {
           payment_status?: "full" | "partial" | "unpaid";
           paid_amount?: number;
-          payment_method?: "Cash" | "Transfer";
+          payment_method?: PaymentMethod;
         };
       }
     ): boolean => {
@@ -3671,21 +4315,31 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       }
 
       const qty = resolvedLines.reduce((sum, it) => sum + it.quantity, 0);
-      const tripTotal = resolvedLines.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+      const tripGrossTotal = resolvedLines.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
       const primaryLine = resolvedLines[0];
       const unitPrice =
         resolvedLines.length === 1
           ? primaryLine.unit_price
           : qty > 0
-          ? Math.round((tripTotal / qty) * 100) / 100
+          ? Math.round((tripGrossTotal / qty) * 100) / 100
           : primaryLine.unit_price;
 
       const nextWithVat =
         dispatchData.with_vat !== undefined
           ? Boolean(dispatchData.with_vat)
           : Boolean(existingDisp.with_vat ?? order.with_vat);
+      const requestedNextWht =
+        nextWithVat &&
+        (dispatchData.with_wht !== undefined
+          ? Boolean(dispatchData.with_wht)
+          : Boolean(existingDisp.with_wht ?? order.with_wht));
+      const tripTaxBreakdown = calculateSaleTaxBreakdown(tripGrossTotal, nextWithVat, requestedNextWht);
+      const nextWithWht = Boolean(nextWithVat && requestedNextWht && tripTaxBreakdown.whtAmount > 0);
+      const tripTotal = tripTaxBreakdown.netTotal;
       const nextLoc = dispatchData.delivery_location?.trim() || order.delivery_location || "";
-      const nextInvoiceNo = dispatchData.sale_invoice_no?.trim() || existingDisp.sale_invoice_no;
+      const nextInvoiceNo =
+        toGdnDocumentNumber(dispatchData.sale_invoice_no?.trim() || existingDisp.sale_invoice_no) ||
+        existingDisp.sale_invoice_no;
       const nextFsNo =
         dispatchData.fs_no !== undefined ? dispatchData.fs_no.trim() || undefined : existingDisp.fs_no;
 
@@ -3702,6 +4356,12 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         nextPayMethod = pc.payment_method || existingDisp.payment_method || "Cash";
       }
 
+      const nextHasTaxAttachment = nextWithVat
+        ? dispatchData.has_tax_attachment !== undefined
+          ? Boolean(dispatchData.has_tax_attachment)
+          : (existingDisp.has_tax_attachment ?? order.has_tax_attachment) !== false
+        : undefined;
+
       const updatedDispatch: OrderDispatch = {
         ...existingDisp,
         date: dispatchData.date,
@@ -3711,6 +4371,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         items: resolvedLines,
         unit_price: unitPrice,
         with_vat: nextWithVat,
+        has_tax_attachment: nextHasTaxAttachment,
+        with_wht: nextWithWht,
+        wht_amount: tripTaxBreakdown.whtAmount,
         sale_invoice_no: nextInvoiceNo,
         fs_no: nextFsNo,
         paid_amount: nextPaidAmount,
@@ -3799,6 +4462,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
                   unit_price: unitPrice,
                   items: nextSaleItems,
                   with_vat: nextWithVat,
+                  has_tax_attachment: nextHasTaxAttachment,
+                  with_wht: nextWithWht,
+                  wht_amount: tripTaxBreakdown.whtAmount,
                   total_price: tripTotal,
                   loading_status: updatedDispatch.loading_status,
                   loaded_by: updatedDispatch.loaded_by,
@@ -3988,6 +4654,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         dispatched_quantity: computed.dispatched_quantity ?? existingOrder.dispatched_quantity,
         hcb_type_id: computed.hcb_type_id ?? existingOrder.hcb_type_id,
         unit_price: computed.unit_price ?? existingOrder.unit_price,
+        with_vat: computed.with_vat ?? existingOrder.with_vat,
+        with_wht: computed.with_wht ?? existingOrder.with_wht,
+        wht_amount: computed.wht_amount ?? existingOrder.wht_amount,
         total_price: computed.total_price ?? existingOrder.total_price,
         status: computed.status ?? existingOrder.status,
       };
@@ -4070,7 +4739,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       if (!customer) {
         return { success: false, error: "Account not found with this Phone Number or Name." };
       }
-      if (pin && customer.password_pin && customer.password_pin !== pin && pin !== "1234") {
+      if (pin && customer.password_pin && customer.password_pin !== pin) {
         return { success: false, error: "Incorrect PIN / Password." };
       }
       setCurrentCustomerUser(customer);
@@ -4247,7 +4916,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       const targetLocation = input.machine_id && input.machine_id !== "other" ? input.machine_id : (machines[0]?.id || "m-1");
       const id = "mp-" + Math.random().toString(36).substring(2, 9);
-      const payMethod: "Cash" | "Transfer" = "Transfer";
+      const payMethod: PaymentMethod = (input.payment_method || "").trim() || getDefaultBankPaymentMethod(company);
       const purchase: MaterialPurchase = {
         ...input,
         id,
@@ -4304,7 +4973,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       notifySuccess(`Purchase recorded for ${input.material_name} (${paymentStatus === "Paid" ? "Paid in Full" : paymentStatus}).`);
       return true;
     },
-    [machines, materialPurchases, addAuditLog]
+    [machines, materialPurchases, company, addAuditLog]
   );
 
   const updateMaterialPurchase = useCallback(
@@ -4339,7 +5008,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
 
       const targetLocation =
         input.machine_id && input.machine_id !== "other" ? input.machine_id : machines[0]?.id || "m-1";
-      const payMethod: "Cash" | "Transfer" = input.payment_method || existing.payment_method || "Transfer";
+      const payMethod: PaymentMethod = (input.payment_method || existing.payment_method || "").trim() || getDefaultBankPaymentMethod(company);
 
       const updatedPurchase: MaterialPurchase = {
         ...existing,
@@ -4405,7 +5074,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       notifySuccess(`Material purchase (${input.material_name}) updated.`);
       return true;
     },
-    [materialPurchases, machines, addAuditLog]
+    [materialPurchases, machines, company, addAuditLog]
   );
 
   const addPumicePurchase = useCallback(
@@ -4442,7 +5111,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       const unit: "Truck" | "Trip" = input.unit || "Trip";
       const unitWord = qty === 1 ? unit : `${unit}s`;
       const machineId = input.machine_id || machines[0]?.id || "m-1";
-      const payMethod: "Cash" | "Transfer" = "Transfer";
+      const payMethod: PaymentMethod = (input.payment_method || "").trim() || getDefaultBankPaymentMethod(company);
       const purchase: PumicePurchase = {
         ...input,
         id,
@@ -4461,6 +5130,17 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       };
 
       setPumicePurchases((prev) => [purchase, ...prev]);
+
+      const ptx: PumiceStockTransaction = {
+        id: "ptx-" + Math.random().toString(36).substring(2, 9),
+        date: input.date,
+        type: "Purchase",
+        quantity_trucks: qty,
+        ref_id: id,
+        notes: [canonOwner || canonDriver || "Vendor", canonPlace, purchase.truck_plate_number].filter(Boolean).join(" • "),
+        created_at: new Date().toISOString(),
+      };
+      setPumiceTransactions((prev) => [ptx, ...prev]);
 
       const vendorName = purchase.owner_name || purchase.supplier_driver_name || "Pumice Vendor";
       if (paidAmount > 0) {
@@ -4483,7 +5163,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       addAuditLog("Record Pumice Purchase", "Materials", `Recorded pumice purchase from ${vendorName} (${qty} ${unitWord})`);
       return true;
     },
-    [machines, pumicePurchases, addAuditLog]
+    [machines, pumicePurchases, company, addAuditLog]
   );
 
   const addPumicePurchasesBatch = useCallback(
@@ -4508,6 +5188,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       const newPayments: SupplierPayment[] = [];
       let totalTrips = 0;
 
+      const batchPayId =
+        inputs.length > 1
+          ? `spbatch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`
+          : undefined;
       inputs.forEach((input, idx) => {
         const qty = Number(input.quantity_trucks) || 0;
         const unitPrice = Number(input.unit_price) || 0;
@@ -4531,7 +5215,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         const unit: "Truck" | "Trip" = input.unit || "Trip";
         const unitWord = qty === 1 ? unit : `${unit}s`;
         const machineId = input.machine_id || machines[0]?.id || "m-1";
-        const payMethod: "Cash" | "Transfer" = "Transfer";
+        const payMethod: PaymentMethod = (input.payment_method || "").trim() || getDefaultBankPaymentMethod(company);
 
         const purchase: PumicePurchase = {
           ...input,
@@ -4556,6 +5240,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         if (paidAmount > 0) {
           newPayments.push({
             id: `sp-${Math.random().toString(36).substring(2, 9)}-${idx}`,
+            ...(batchPayId ? { batch_id: batchPayId } : {}),
             date: input.date,
             supplier_name: vendorName,
             purchase_id: id,
@@ -4569,7 +5254,23 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         }
       });
 
+      if (newPayments.length === 1 && newPayments[0].batch_id) {
+        delete newPayments[0].batch_id;
+      }
+
       setPumicePurchases((prev) => [...newPurchases, ...prev]);
+      setPumiceTransactions((prev) => [
+        ...newPurchases.map((np, idx) => ({
+          id: `ptx-${Math.random().toString(36).substring(2, 9)}-${idx}`,
+          date: np.date,
+          type: "Purchase" as const,
+          quantity_trucks: np.quantity_trucks,
+          ref_id: np.id,
+          notes: [np.owner_name || np.supplier_driver_name || "Vendor", np.material_place, np.truck_plate_number].filter(Boolean).join(" • "),
+          created_at: nowIso,
+        })),
+        ...prev,
+      ]);
       if (newPayments.length > 0) {
         setSupplierPayments((prev) => [...newPayments, ...prev]);
       }
@@ -4588,7 +5289,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     },
-    [machines, pumicePurchases, addAuditLog]
+    [machines, pumicePurchases, company, addAuditLog]
   );
 
   const updatePumicePurchase = useCallback(
@@ -4632,7 +5333,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       const unit: "Truck" | "Trip" = input.unit || "Trip";
       const unitWord = qty === 1 ? unit : `${unit}s`;
       const machineId = input.machine_id || machines[0]?.id || "m-1";
-      const payMethod: "Cash" | "Transfer" = input.payment_method || existing.payment_method || "Transfer";
+      const payMethod: PaymentMethod = (input.payment_method || existing.payment_method || "").trim() || getDefaultBankPaymentMethod(company);
 
       const updatedPurchase: PumicePurchase = {
         ...existing,
@@ -4652,6 +5353,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       };
 
       setPumicePurchases((prev) => prev.map((p) => (p.id === id ? updatedPurchase : p)));
+      setPumiceTransactions((prev) => {
+        const remaining = prev.filter((pt) => pt.ref_id !== id);
+        const updatedTx: PumiceStockTransaction = {
+          id: "ptx-" + Math.random().toString(36).substring(2, 9),
+          date: input.date,
+          type: "Purchase",
+          quantity_trucks: qty,
+          ref_id: id,
+          notes: [canonOwner || canonDriver || "Vendor", canonPlace, updatedPurchase.truck_plate_number].filter(Boolean).join(" • "),
+          created_at: new Date().toISOString(),
+        };
+        return [updatedTx, ...remaining];
+      });
 
       const vendorName = updatedPurchase.owner_name || updatedPurchase.supplier_driver_name || "Pumice Vendor";
       setSupplierPayments((prev) => {
@@ -4676,7 +5390,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       addAuditLog("Edit Pumice Purchase", "Materials", `Updated pumice purchase from ${vendorName} (${totalPrice} Br)`);
       return true;
     },
-    [pumicePurchases, machines, addAuditLog]
+    [pumicePurchases, machines, company, addAuditLog]
   );
 
   const updatePumiceVendor = useCallback(
@@ -4805,7 +5519,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const payPumicePurchase = useCallback(
-    (purchaseId: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string): boolean => {
+    (purchaseId: string, amount: number, method: PaymentMethod, referenceNo?: string): boolean => {
       const pp = pumicePurchases.find((p) => p.id === purchaseId);
       if (!pp) return false;
       const numAmt = Number(amount) || 0;
@@ -4869,7 +5583,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const payPumiceVendorBalance = useCallback(
-    (vendorName: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string): boolean => {
+    (vendorName: string, amount: number, method: PaymentMethod, referenceNo?: string): boolean => {
       const cleanKey = normalizeEntityKey(vendorName);
       const displayVendor = normalizeEntityName(vendorName);
       const numAmt = Number(amount) || 0;
@@ -4940,6 +5654,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       const p = pumicePurchases.find((item) => item.id === id);
       if (!p) return false;
       setPumicePurchases((prev) => prev.filter((item) => item.id !== id));
+      setPumiceTransactions((prev) => prev.filter((pt) => pt.ref_id !== id));
       setSupplierPayments((prev) => prev.filter((sp) => sp.purchase_id !== id));
       notifySuccess("Pumice purchase record deleted.");
       addAuditLog("Delete Pumice Purchase", "Materials", `Deleted pumice purchase record (${p.owner_name || p.supplier_driver_name})`);
@@ -4948,8 +5663,28 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [pumicePurchases, addAuditLog]
   );
 
+  const deletePumicePurchasesBulk = useCallback(
+    (ids: string[]): boolean => {
+      const targetIds = Array.from(new Set(ids.filter(Boolean)));
+      if (targetIds.length === 0) return false;
+      const idSet = new Set(targetIds);
+      const matched = pumicePurchases.filter((item) => idSet.has(item.id));
+      if (matched.length === 0) return false;
+      const matchedSet = new Set(matched.map((m) => m.id));
+
+      setPumicePurchases((prev) => prev.filter((item) => !matchedSet.has(item.id)));
+      setPumiceTransactions((prev) => prev.filter((pt) => !pt.ref_id || !matchedSet.has(pt.ref_id)));
+      setSupplierPayments((prev) => prev.filter((sp) => !sp.purchase_id || !matchedSet.has(sp.purchase_id)));
+
+      addAuditLog("Bulk Delete Pumice Purchases", "Materials", `Deleted ${matched.length} pumice purchase record(s)`);
+      notifySuccess(`Deleted ${matched.length} pumice purchase${matched.length === 1 ? "" : "s"}.`);
+      return true;
+    },
+    [pumicePurchases, addAuditLog]
+  );
+
   const payMaterialPurchase = useCallback(
-    (purchaseId: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string): boolean => {
+    (purchaseId: string, amount: number, method: PaymentMethod, referenceNo?: string): boolean => {
       const mp = materialPurchases.find((p) => p.id === purchaseId);
       if (!mp) return false;
       const numAmt = Number(amount) || 0;
@@ -5012,7 +5747,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const paySupplierBalance = useCallback(
-    (supplierName: string, amount: number, method: "Cash" | "Transfer", referenceNo?: string): boolean => {
+    (supplierName: string, amount: number, method: PaymentMethod, referenceNo?: string): boolean => {
       const cleanKey = normalizeEntityKey(supplierName);
       const displaySupplier = normalizeEntityName(supplierName);
       const numAmt = Number(amount) || 0;
@@ -5076,6 +5811,350 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [addAuditLog]
   );
 
+  const updateSupplierPayment = useCallback(
+    (
+      id: string,
+      updates: {
+        date: string;
+        supplier_name: string;
+        amount: number;
+        method: PaymentMethod;
+        reference_no?: string;
+        notes?: string;
+      }
+    ): boolean => {
+      const existing = supplierPayments.find((sp) => sp.id === id);
+      if (!existing) {
+        notifyError("Supplier payment record not found.");
+        return false;
+      }
+      const nextAmount = Math.round((Number(updates.amount) || 0) * 100) / 100;
+      if (nextAmount <= 0) {
+        notifyError("Payment amount must be greater than 0.");
+        return false;
+      }
+      const nextSupplier = normalizeEntityName(updates.supplier_name) || existing.supplier_name;
+      if (!nextSupplier) {
+        notifyError("Supplier / payee name is required.");
+        return false;
+      }
+      const nextMethod = (updates.method || "").trim() || existing.method || "Cash";
+      const nextRef = updates.reference_no?.trim() || undefined;
+      const updatedSp: SupplierPayment = {
+        ...existing,
+        date: updates.date || existing.date,
+        supplier_name: nextSupplier,
+        amount: nextAmount,
+        method: nextMethod,
+        reference_no: nextRef,
+        notes: updates.notes?.trim() || undefined,
+      };
+
+      const nextSupplierPayments = supplierPayments.map((sp) => (sp.id === id ? updatedSp : sp));
+      setSupplierPayments(nextSupplierPayments);
+
+      if (existing.purchase_id) {
+        const sumForPurchase = Math.round(
+          nextSupplierPayments
+            .filter((sp) => sp.purchase_id === existing.purchase_id)
+            .reduce((sum, sp) => sum + (Number(sp.amount) || 0), 0) * 100
+        ) / 100;
+
+        setMaterialPurchases((prev) =>
+          prev.map((mp) => {
+            if (mp.id !== existing.purchase_id) return mp;
+            const status: "Paid" | "Partial" | "Credit" =
+              mp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...mp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+              payment_method: nextMethod,
+              reference_no: nextRef ?? mp.reference_no,
+            };
+          })
+        );
+        setPumicePurchases((prev) =>
+          prev.map((pp) => {
+            if (pp.id !== existing.purchase_id) return pp;
+            const status: "Paid" | "Partial" | "Credit" =
+              pp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...pp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+              payment_method: nextMethod,
+              reference_no: nextRef ?? pp.reference_no,
+            };
+          })
+        );
+      }
+
+      addAuditLog(
+        "Edit Supplier Payment",
+        "Materials",
+        `Updated supplier payment to ${nextSupplier}: Br ${nextAmount.toLocaleString()} (${nextMethod})`
+      );
+      notifySuccess("Supplier payment updated.");
+      return true;
+    },
+    [supplierPayments, addAuditLog]
+  );
+
+  const updateSupplierPaymentGroup = useCallback(
+    (
+      ids: string[],
+      updates: {
+        date: string;
+        supplier_name: string;
+        amount: number;
+        method: PaymentMethod;
+        reference_no?: string;
+        notes?: string;
+      }
+    ): boolean => {
+      const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+      if (uniqueIds.length === 0) return false;
+      if (uniqueIds.length === 1) {
+        return updateSupplierPayment(uniqueIds[0], updates);
+      }
+
+      const idSet = new Set(uniqueIds);
+      const targetPayments = supplierPayments.filter((sp) => idSet.has(sp.id));
+      if (targetPayments.length === 0) {
+        notifyError("Supplier payment records not found.");
+        return false;
+      }
+
+      const nextAmount = round2(Number(updates.amount) || 0);
+      if (nextAmount <= 0) {
+        notifyError("Payment amount must be greater than 0.");
+        return false;
+      }
+
+      const nextSupplier =
+        normalizeEntityName(updates.supplier_name) || targetPayments[0].supplier_name;
+      if (!nextSupplier) {
+        notifyError("Supplier / payee name is required.");
+        return false;
+      }
+
+      const nextMethod = (updates.method || "").trim() || targetPayments[0].method || "Cash";
+      const nextRef = updates.reference_no?.trim() || undefined;
+      const nextDate = updates.date || targetPayments[0].date;
+      const nextNotes = updates.notes?.trim() || undefined;
+      const sharedBatchId =
+        targetPayments.find((sp) => sp.batch_id)?.batch_id ||
+        `spbatch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+      const matById = new Map<string, MaterialPurchase>();
+      for (const mp of materialPurchases) matById.set(mp.id, mp);
+      const pumById = new Map<string, PumicePurchase>();
+      for (const pp of pumicePurchases) pumById.set(pp.id, pp);
+
+      const orderedTargets = [...targetPayments].sort((a, b) => a.id.localeCompare(b.id));
+      const currentGroupTotal = round2(
+        orderedTargets.reduce((sum, sp) => sum + (Number(sp.amount) || 0), 0)
+      );
+
+      const updatedById = new Map<string, SupplierPayment>();
+      if (Math.abs(nextAmount - currentGroupTotal) <= 0.009) {
+        for (const sp of orderedTargets) {
+          updatedById.set(sp.id, {
+            ...sp,
+            batch_id: sharedBatchId,
+            date: nextDate,
+            supplier_name: nextSupplier,
+            method: nextMethod,
+            reference_no: nextRef,
+            notes: nextNotes ?? sp.notes,
+          });
+        }
+      } else {
+        let remaining = nextAmount;
+        for (let i = 0; i < orderedTargets.length; i++) {
+          const sp = orderedTargets[i];
+          if (remaining <= 0) continue;
+          const isLast = i === orderedTargets.length - 1;
+          let alloc = remaining;
+          if (!isLast) {
+            const linked = sp.purchase_id
+              ? matById.get(sp.purchase_id) || pumById.get(sp.purchase_id)
+              : undefined;
+            const otherPaid = sp.purchase_id
+              ? supplierPayments
+                  .filter((op) => op.purchase_id === sp.purchase_id && !idSet.has(op.id))
+                  .reduce((s, op) => s + (Number(op.amount) || 0), 0)
+              : 0;
+            const totalPrice = Number(linked?.total_price) || 0;
+            const cap =
+              totalPrice > 0
+                ? Math.max(0, round2(totalPrice - otherPaid))
+                : Number(sp.amount) || 0;
+            alloc = Math.min(remaining, cap);
+          }
+          alloc = round2(alloc);
+          if (alloc > 0) {
+            updatedById.set(sp.id, {
+              ...sp,
+              batch_id: sharedBatchId,
+              date: nextDate,
+              supplier_name: nextSupplier,
+              amount: alloc,
+              method: nextMethod,
+              reference_no: nextRef,
+              notes: nextNotes ?? sp.notes,
+            });
+            remaining = round2(remaining - alloc);
+          }
+        }
+      }
+
+      const nextSupplierPayments: SupplierPayment[] = [];
+      for (const sp of supplierPayments) {
+        if (!idSet.has(sp.id)) {
+          nextSupplierPayments.push(sp);
+        } else {
+          const replacement = updatedById.get(sp.id);
+          if (replacement) nextSupplierPayments.push(replacement);
+        }
+      }
+      setSupplierPayments(nextSupplierPayments);
+
+      const affectedPurchaseIds = new Set(
+        orderedTargets.map((sp) => sp.purchase_id).filter((pid): pid is string => Boolean(pid))
+      );
+      if (affectedPurchaseIds.size > 0) {
+        const purchaseTotals = new Map<string, number>();
+        affectedPurchaseIds.forEach((pid) => {
+          const sum = round2(
+            nextSupplierPayments
+              .filter((sp) => sp.purchase_id === pid)
+              .reduce((acc, sp) => acc + (Number(sp.amount) || 0), 0)
+          );
+          purchaseTotals.set(pid, sum);
+        });
+
+        setMaterialPurchases((prev) =>
+          prev.map((mp) => {
+            if (!affectedPurchaseIds.has(mp.id)) return mp;
+            const sumForPurchase = purchaseTotals.get(mp.id) ?? 0;
+            const status: "Paid" | "Partial" | "Credit" =
+              mp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...mp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+              payment_method: nextMethod,
+              reference_no: nextRef ?? mp.reference_no,
+            };
+          })
+        );
+
+        setPumicePurchases((prev) =>
+          prev.map((pp) => {
+            if (!affectedPurchaseIds.has(pp.id)) return pp;
+            const sumForPurchase = purchaseTotals.get(pp.id) ?? 0;
+            const status: "Paid" | "Partial" | "Credit" =
+              pp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...pp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+              payment_method: nextMethod,
+              reference_no: nextRef ?? pp.reference_no,
+            };
+          })
+        );
+      }
+
+      addAuditLog(
+        "Edit Bulk Supplier Payment",
+        "Materials",
+        `Updated combined supplier payment to ${nextSupplier} (${orderedTargets.length} items): Br ${nextAmount.toLocaleString()} (${nextMethod})`
+      );
+      notifySuccess("Combined supplier payment updated.");
+      return true;
+    },
+    [supplierPayments, materialPurchases, pumicePurchases, updateSupplierPayment, addAuditLog]
+  );
+
+  const deleteSupplierPayment = useCallback(
+    (id: string): boolean => {
+      const existing = supplierPayments.find((sp) => sp.id === id);
+      if (!existing) return false;
+
+      const nextSupplierPayments = supplierPayments.filter((sp) => sp.id !== id);
+      setSupplierPayments(nextSupplierPayments);
+
+      if (existing.purchase_id) {
+        const sumForPurchase = Math.round(
+          nextSupplierPayments
+            .filter((sp) => sp.purchase_id === existing.purchase_id)
+            .reduce((sum, sp) => sum + (Number(sp.amount) || 0), 0) * 100
+        ) / 100;
+
+        setMaterialPurchases((prev) =>
+          prev.map((mp) => {
+            if (mp.id !== existing.purchase_id) return mp;
+            const status: "Paid" | "Partial" | "Credit" =
+              mp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...mp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+            };
+          })
+        );
+        setPumicePurchases((prev) =>
+          prev.map((pp) => {
+            if (pp.id !== existing.purchase_id) return pp;
+            const status: "Paid" | "Partial" | "Credit" =
+              pp.total_price - sumForPurchase <= 0.01
+                ? "Paid"
+                : sumForPurchase > 0
+                ? "Partial"
+                : "Credit";
+            return {
+              ...pp,
+              paid_amount: sumForPurchase,
+              payment_status: status,
+            };
+          })
+        );
+      }
+
+      addAuditLog(
+        "Delete Supplier Payment",
+        "Materials",
+        `Deleted payment to ${existing.supplier_name} (Br ${existing.amount})`
+      );
+      notifySuccess("Supplier payment deleted.");
+      return true;
+    },
+    [supplierPayments, addAuditLog]
+  );
+
   const deleteMaterialPurchase = useCallback(
     (id: string): boolean => {
       const mp = materialPurchases.find((p) => p.id === id);
@@ -5091,6 +6170,36 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       setMaterialPurchases((prev) => prev.filter((p) => p.id !== id));
       addAuditLog("Delete Material Purchase", "Materials", `Deleted purchase of ${mp.material_name} (${mp.total_price} ETB)`);
       notifySuccess(`Material purchase deleted.`);
+      return true;
+    },
+    [materialPurchases, addAuditLog]
+  );
+
+  const deleteMaterialPurchasesBulk = useCallback(
+    (ids: string[]): boolean => {
+      const targetIds = Array.from(new Set(ids.filter(Boolean)));
+      if (targetIds.length === 0) return false;
+      const idSet = new Set(targetIds);
+      const matched = materialPurchases.filter((p) => idSet.has(p.id));
+      if (matched.length === 0) return false;
+
+      const matchedSet = new Set(matched.map((p) => p.id));
+      const cementIds = new Set(
+        matched.filter((p) => p.material_name === "Cement").map((p) => p.id)
+      );
+
+      if (cementIds.size > 0) {
+        setCementTransactions((prev) => prev.filter((tx) => !tx.ref_id || !cementIds.has(tx.ref_id)));
+      }
+      setSupplierPayments((prev) => prev.filter((sp) => !sp.purchase_id || !matchedSet.has(sp.purchase_id)));
+      setMaterialPurchases((prev) => prev.filter((p) => !matchedSet.has(p.id)));
+
+      addAuditLog(
+        "Bulk Delete Material Purchases",
+        "Materials",
+        `Deleted ${matched.length} material purchase(s) and reversed linked stock & supplier payments`
+      );
+      notifySuccess(`Deleted ${matched.length} material purchase${matched.length === 1 ? "" : "s"}.`);
       return true;
     },
     [materialPurchases, addAuditLog]
@@ -5175,16 +6284,836 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     [addAuditLog]
   );
 
+  const updateExpense = useCallback(
+    (id: string, input: Omit<ExpenseRecord, "id" | "created_at">): boolean => {
+      const existing = expenses.find((e) => e.id === id);
+      if (!existing) {
+        notifyError("Expense record not found.");
+        return false;
+      }
+      const price = Number(input.price) || 0;
+      if (price <= 0) {
+        notifyError("Expense amount must be greater than 0.");
+        return false;
+      }
+      const updatedRecord: ExpenseRecord = {
+        ...existing,
+        ...input,
+        id: existing.id,
+        price,
+        linked_vat_purchase_id: existing.linked_vat_purchase_id,
+        created_at: existing.created_at,
+      };
+      setExpenses((prev) => prev.map((e) => (e.id === id ? updatedRecord : e)));
+      addAuditLog("Update Expense", "Finance", `${input.expense_type}: ${input.title} (${price} ETB)`);
+      notifySuccess("Expense updated.");
+      return true;
+    },
+    [expenses, addAuditLog]
+  );
+
   const deleteExpense = useCallback(
     (id: string): boolean => {
       const exp = expenses.find((e) => e.id === id);
       if (!exp) return false;
       setExpenses((prev) => prev.filter((e) => e.id !== id));
+      if (exp.linked_vat_purchase_id) {
+        setVatPurchases((prev) =>
+          prev.map((vp) => {
+            if (vp.id !== exp.linked_vat_purchase_id) return vp;
+            const clearReturn = vp.linked_expense_id === exp.id;
+            const clearPurchase = vp.linked_purchase_expense_id === exp.id;
+            return {
+              ...vp,
+              ...(clearReturn || (!clearPurchase && vp.linked_expense_id)
+                ? { linked_expense_id: undefined }
+                : {}),
+              ...(clearPurchase
+                ? { linked_purchase_expense_id: undefined, is_expense: false }
+                : {}),
+            };
+          })
+        );
+      }
       addAuditLog("Delete Expense", "Finance", `Deleted expense: ${exp.title} (${exp.price} ETB)`);
       notifySuccess("Expense deleted.");
       return true;
     },
     [expenses, addAuditLog]
+  );
+
+  // GOVERNMENT TAX & VAT LEDGER:
+  const addVatPurchase = useCallback(
+    (input: Omit<VatPurchaseRecord, "id" | "created_at">): boolean => {
+      const beforeVat = Number(input.before_vat_amount) || 0;
+      if (beforeVat <= 0) {
+        notifyError("Before-VAT purchase amount must be greater than 0.");
+        return false;
+      }
+      if (!input.supplier_name.trim() || !input.material_or_service.trim()) {
+        notifyError("Supplier name and material/service description are required.");
+        return false;
+      }
+      const id = "vatp-" + Math.random().toString(36).substring(2, 9);
+      const vatAmount = Math.round((Number(input.vat_amount) || 0) * 100) / 100;
+      const whtAmount = Math.round((Number(input.wht_amount) || 0) * 100) / 100;
+      const totalAmount = Math.round((Number(input.total_amount) || 0) * 100) / 100;
+      const withWht = Boolean(input.with_wht);
+      const returnEnabled = Boolean(input.return_enabled);
+      const vatPct = returnEnabled
+        ? Math.max(0, Math.min(100, Number(input.vat_deduction_pct) || 0))
+        : 0;
+      const vatDeductionAmount = returnEnabled
+        ? Math.round(vatAmount * (vatPct / 100) * 100) / 100
+        : 0;
+      const netPaid = Math.max(0, Math.round((totalAmount - (withWht ? whtAmount : 0)) * 100) / 100);
+      const returnedAmount = returnEnabled
+        ? Math.max(0, Math.round((netPaid - vatDeductionAmount) * 100) / 100)
+        : 0;
+      const returnAccount = returnEnabled
+        ? input.return_account?.trim() || "Cash"
+        : undefined;
+
+      const isExpense = Boolean(input.is_expense);
+      const rawExpenseType = input.expense_type;
+      const purchaseExpenseType: ExpenseRecord["expense_type"] =
+        rawExpenseType && rawExpenseType !== "% of VAT" ? rawExpenseType : "Other";
+      const purchaseExpenseDesc =
+        (input.expense_description || "").trim() || input.material_or_service.trim();
+
+      let linkedExpenseId: string | undefined;
+      let linkedPurchaseExpenseId: string | undefined;
+      const nowIso = new Date().toISOString();
+      const expensesToAdd: ExpenseRecord[] = [];
+
+      if (returnEnabled && vatDeductionAmount > 0) {
+        linkedExpenseId = "exp-" + Math.random().toString(36).substring(2, 9);
+        const vatExpenseRecord: ExpenseRecord = {
+          id: linkedExpenseId,
+          date: input.date,
+          expense_type: "% of VAT",
+          title: `${vatPct}% of VAT — ${input.material_or_service.trim()}`,
+          price: vatDeductionAmount,
+          paid_to: input.supplier_name.trim(),
+          payment_method: "Deducted from VAT Return",
+          receipt_no: input.invoice_no.trim() || undefined,
+          notes: `Deducted ${vatPct}% of Br ${vatAmount.toLocaleString()} VAT · Returned Br ${returnedAmount.toLocaleString()} to ${returnAccount}`,
+          linked_vat_purchase_id: id,
+          created_at: nowIso,
+        };
+        expensesToAdd.push(vatExpenseRecord);
+      }
+
+      if (isExpense && netPaid > 0) {
+        linkedPurchaseExpenseId = "exp-" + Math.random().toString(36).substring(2, 9);
+        const purchaseExpenseRecord: ExpenseRecord = {
+          id: linkedPurchaseExpenseId,
+          date: input.date,
+          expense_type: purchaseExpenseType,
+          title: purchaseExpenseDesc,
+          price: netPaid,
+          paid_to: input.supplier_name.trim(),
+          payment_method: input.payment_method?.trim() || "Cash",
+          receipt_no: input.invoice_no.trim() || undefined,
+          notes: input.notes?.trim() || undefined,
+          linked_vat_purchase_id: id,
+          created_at: nowIso,
+        };
+        expensesToAdd.push(purchaseExpenseRecord);
+      }
+
+      if (expensesToAdd.length > 0) {
+        setExpenses((prev) => [...expensesToAdd, ...prev]);
+      }
+
+      const record: VatPurchaseRecord = {
+        ...input,
+        id,
+        supplier_name: input.supplier_name.trim(),
+        supplier_tin: input.supplier_tin?.trim() || undefined,
+        invoice_no: input.invoice_no.trim(),
+        material_or_service: input.material_or_service.trim(),
+        before_vat_amount: Math.round(beforeVat * 100) / 100,
+        vat_amount: vatAmount,
+        with_wht: withWht,
+        wht_amount: whtAmount,
+        total_amount: totalAmount,
+        payment_method: input.payment_method?.trim() || "Cash",
+        return_enabled: returnEnabled,
+        return_account: returnAccount,
+        vat_deduction_pct: returnEnabled ? vatPct : undefined,
+        vat_deduction_amount: returnEnabled ? vatDeductionAmount : undefined,
+        returned_amount: returnEnabled ? returnedAmount : undefined,
+        linked_expense_id: linkedExpenseId,
+        is_expense: isExpense,
+        expense_type: isExpense ? purchaseExpenseType : undefined,
+        expense_description: isExpense ? purchaseExpenseDesc : undefined,
+        linked_purchase_expense_id: linkedPurchaseExpenseId,
+        created_at: nowIso,
+      };
+      setVatPurchases((prev) => [record, ...prev]);
+      addAuditLog(
+        "Add VAT Purchase",
+        "Tax Ledger",
+        returnEnabled
+          ? `${record.supplier_name} (${record.invoice_no}) — Input VAT: Br ${record.vat_amount} | Returned Br ${returnedAmount} to ${returnAccount} (${vatPct}% VAT Expense: Br ${vatDeductionAmount})`
+          : isExpense
+          ? `${record.supplier_name} (${record.invoice_no}) — Input VAT: Br ${record.vat_amount} · Expense (${purchaseExpenseType}): ${purchaseExpenseDesc}`
+          : `${record.supplier_name} (${record.invoice_no}) — Input VAT: Br ${record.vat_amount}`
+      );
+      notifySuccess(
+        returnEnabled && vatDeductionAmount > 0
+          ? `VAT purchase recorded. Br ${returnedAmount.toLocaleString()} returned to ${returnAccount} and Br ${vatDeductionAmount.toLocaleString()} logged as % of VAT expense.`
+          : isExpense
+          ? `VAT purchase recorded and logged to Expenses (${purchaseExpenseType}: ${purchaseExpenseDesc}).`
+          : "VAT purchase recorded."
+      );
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const deleteVatPurchase = useCallback(
+    (id: string): boolean => {
+      const found = vatPurchases.find((v) => v.id === id);
+      if (!found) return false;
+      setVatPurchases((prev) => prev.filter((v) => v.id !== id));
+      setExpenses((prev) =>
+        prev.filter(
+          (e) =>
+            e.linked_vat_purchase_id !== id &&
+            (!found.linked_expense_id || e.id !== found.linked_expense_id) &&
+            (!found.linked_purchase_expense_id || e.id !== found.linked_purchase_expense_id)
+        )
+      );
+      addAuditLog("Delete VAT Purchase", "Tax Ledger", `Removed purchase ${found.invoice_no} (${found.supplier_name})`);
+      notifySuccess("VAT purchase deleted.");
+      return true;
+    },
+    [vatPurchases, addAuditLog]
+  );
+
+  const addPayrollTax = useCallback(
+    (input: Omit<PayrollTaxRecord, "id" | "created_at">): boolean => {
+      const payable = Number(input.total_payable) || 0;
+      if (payable <= 0) {
+        notifyError("Payroll tax payable amount must be greater than 0.");
+        return false;
+      }
+      if (!input.period.trim()) {
+        notifyError("Tax period is required.");
+        return false;
+      }
+      const id = "ptax-" + Math.random().toString(36).substring(2, 9);
+      const record: PayrollTaxRecord = {
+        ...input,
+        id,
+        period: input.period.trim(),
+        department_or_group: input.department_or_group.trim() || "All Staff",
+        total_payable: Math.round(payable * 100) / 100,
+        status: input.status || "Declared & Unpaid",
+        created_at: new Date().toISOString(),
+      };
+      setPayrollTaxes((prev) => [record, ...prev]);
+      addAuditLog("Record Payroll Tax", "Tax Ledger", `${record.period} — Br ${record.total_payable}`);
+      notifySuccess("Payroll tax recorded.");
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const togglePayrollTaxStatus = useCallback(
+    (id: string): boolean => {
+      const found = payrollTaxes.find((p) => p.id === id);
+      if (!found) return false;
+      const nextStatus: PayrollTaxRecord["status"] =
+        found.status === "Declared & Unpaid" ? "Paid to Revenue Bureau" : "Declared & Unpaid";
+      setPayrollTaxes((prev) =>
+        prev.map((p) => (p.id === id ? { ...p, status: nextStatus } : p))
+      );
+      addAuditLog("Update Payroll Tax Status", "Tax Ledger", `${found.period} marked as ${nextStatus}`);
+      notifySuccess(`Payroll tax marked as ${nextStatus}.`);
+      return true;
+    },
+    [payrollTaxes, addAuditLog]
+  );
+
+  const deletePayrollTax = useCallback(
+    (id: string): boolean => {
+      const found = payrollTaxes.find((p) => p.id === id);
+      if (!found) return false;
+      setPayrollTaxes((prev) => prev.filter((p) => p.id !== id));
+      addAuditLog("Delete Payroll Tax", "Tax Ledger", `Removed payroll tax entry for ${found.period}`);
+      notifySuccess("Payroll tax record deleted.");
+      return true;
+    },
+    [payrollTaxes, addAuditLog]
+  );
+
+  const addTaxSettlement = useCallback(
+    (input: Omit<TaxSettlementRecord, "id" | "created_at">): boolean => {
+      const amount = Number(input.amount_paid) || 0;
+      if (amount <= 0) {
+        notifyError("Settlement amount paid must be greater than 0.");
+        return false;
+      }
+      const id = "tset-" + Math.random().toString(36).substring(2, 9);
+      const record: TaxSettlementRecord = {
+        ...input,
+        id,
+        amount_paid: Math.round(amount * 100) / 100,
+        tax_period: input.tax_period.trim() || "Current Period",
+        reference_no: input.reference_no.trim() || "ERCA-RCPT",
+        created_at: new Date().toISOString(),
+      };
+      setTaxSettlements((prev) => [record, ...prev]);
+      addAuditLog(
+        "Pay Tax Settlement",
+        "Tax Ledger",
+        `${record.tax_type} (${record.tax_period}) — Br ${record.amount_paid} via ${record.payment_method}`
+      );
+      notifySuccess("Tax settlement recorded.");
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const updateTaxSettlement = useCallback(
+    (
+      id: string,
+      updates: Partial<Omit<TaxSettlementRecord, "id" | "created_at">>
+    ): boolean => {
+      const existing = taxSettlements.find((s) => s.id === id);
+      if (!existing) {
+        notifyError("Tax settlement record not found.");
+        return false;
+      }
+      const nextAmount =
+        updates.amount_paid !== undefined
+          ? Math.round((Number(updates.amount_paid) || 0) * 100) / 100
+          : existing.amount_paid;
+      if (nextAmount <= 0) {
+        notifyError("Settlement amount paid must be greater than 0.");
+        return false;
+      }
+      const updated: TaxSettlementRecord = {
+        ...existing,
+        ...updates,
+        id: existing.id,
+        created_at: existing.created_at,
+        amount_paid: nextAmount,
+        tax_period:
+          updates.tax_period !== undefined
+            ? updates.tax_period.trim() || existing.tax_period
+            : existing.tax_period,
+        reference_no:
+          updates.reference_no !== undefined
+            ? updates.reference_no.trim() || existing.reference_no
+            : existing.reference_no,
+      };
+      setTaxSettlements((prev) => prev.map((s) => (s.id === id ? updated : s)));
+      addAuditLog(
+        "Edit Tax Settlement",
+        "Tax Ledger",
+        `Updated settlement ${updated.reference_no} (${updated.tax_type}): Br ${nextAmount.toLocaleString()}`
+      );
+      notifySuccess("Tax settlement updated.");
+      return true;
+    },
+    [taxSettlements, addAuditLog]
+  );
+
+  const deleteTaxSettlement = useCallback(
+    (id: string): boolean => {
+      const found = taxSettlements.find((s) => s.id === id);
+      if (!found) return false;
+      setTaxSettlements((prev) => prev.filter((s) => s.id !== id));
+      addAuditLog("Delete Tax Settlement", "Tax Ledger", `Removed settlement ${found.reference_no}`);
+      notifySuccess("Tax settlement deleted.");
+      return true;
+    },
+    [taxSettlements, addAuditLog]
+  );
+
+  const addManualVatSale = useCallback(
+    (input: Omit<ManualVatSaleRecord, "id" | "created_at">): boolean => {
+      const beforeVat = Number(input.before_vat_amount) || 0;
+      if (beforeVat <= 0) {
+        notifyError("Before-VAT sales amount must be greater than 0.");
+        return false;
+      }
+      if (!input.customer_name.trim()) {
+        notifyError("Customer name is required.");
+        return false;
+      }
+      const id = "mvat-" + Math.random().toString(36).substring(2, 9);
+      const record: ManualVatSaleRecord = {
+        ...input,
+        id,
+        invoice_no: input.invoice_no.trim(),
+        customer_name: input.customer_name.trim(),
+        customer_tin: input.customer_tin?.trim() || undefined,
+        before_vat_amount: Math.round(beforeVat * 100) / 100,
+        with_vat: Boolean(input.with_vat),
+        vat_amount: Math.round((Number(input.vat_amount) || 0) * 100) / 100,
+        with_wht: Boolean(input.with_wht),
+        wht_amount: Math.round((Number(input.wht_amount) || 0) * 100) / 100,
+        total_amount: Math.round((Number(input.total_amount) || 0) * 100) / 100,
+        deposit_account: input.deposit_account?.trim() || "Cash",
+        created_at: new Date().toISOString(),
+      };
+      setManualVatSales((prev) => [record, ...prev]);
+      addAuditLog(
+        "Add Manual VAT Sale",
+        "Tax Ledger",
+        `${record.customer_name} (${record.invoice_no}) — VAT: Br ${record.vat_amount}`
+      );
+      notifySuccess("Manual VAT sale recorded.");
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const deleteManualVatSale = useCallback(
+    (id: string): boolean => {
+      const found = manualVatSales.find((m) => m.id === id);
+      if (!found) return false;
+      setManualVatSales((prev) => prev.filter((m) => m.id !== id));
+      addAuditLog("Delete Manual VAT Sale", "Tax Ledger", `Removed manual VAT sale ${found.invoice_no}`);
+      notifySuccess("Manual VAT sale deleted.");
+      return true;
+    },
+    [manualVatSales, addAuditLog]
+  );
+
+  const updateTaxLedgerFsNumbers = useCallback(
+    (
+      updates: Array<{
+        targetKind: "sale" | "batch" | "order" | "manual" | "vat-purchase";
+        targetIds: string[];
+        field: "fs_no" | "wht_fs_no";
+        value: string;
+      }>
+    ): boolean => {
+      if (!updates || updates.length === 0) return false;
+
+      const saleFieldPatch = new Map<string, { fs_no?: string; wht_fs_no?: string }>();
+      const orderFieldPatch = new Map<string, { fs_no?: string; wht_fs_no?: string }>();
+      const manualFieldPatch = new Map<string, { fs_no?: string; wht_fs_no?: string }>();
+      const vatPurFieldPatch = new Map<string, { fs_no?: string; wht_fs_no?: string }>();
+
+      for (const u of updates) {
+        const trimmed = u.value.trim();
+        const stored =
+          u.field === "fs_no" && trimmed.toUpperCase() === "FS 000000"
+            ? ""
+            : trimmed;
+
+        for (const tid of u.targetIds) {
+          if (u.targetKind === "sale" || u.targetKind === "batch") {
+            const cur = saleFieldPatch.get(tid) || {};
+            cur[u.field] = stored;
+            saleFieldPatch.set(tid, cur);
+          } else if (u.targetKind === "order") {
+            const cur = orderFieldPatch.get(tid) || {};
+            cur[u.field] = stored;
+            orderFieldPatch.set(tid, cur);
+          } else if (u.targetKind === "manual") {
+            const cur = manualFieldPatch.get(tid) || {};
+            cur[u.field] = stored;
+            manualFieldPatch.set(tid, cur);
+          } else if (u.targetKind === "vat-purchase") {
+            const cur = vatPurFieldPatch.get(tid) || {};
+            cur[u.field] = stored;
+            vatPurFieldPatch.set(tid, cur);
+          }
+        }
+      }
+
+      if (saleFieldPatch.size > 0) {
+        setSales((prev) =>
+          prev.map((s) => {
+            const patch = saleFieldPatch.get(s.id);
+            if (!patch) return s;
+            return {
+              ...s,
+              ...(patch.fs_no !== undefined ? { fs_no: patch.fs_no || undefined } : {}),
+              ...(patch.wht_fs_no !== undefined ? { wht_fs_no: patch.wht_fs_no || undefined } : {}),
+            };
+          })
+        );
+      }
+
+      if (saleFieldPatch.size > 0 || orderFieldPatch.size > 0) {
+        setOrders((prev) =>
+          prev.map((ord) => {
+            const ordPatch = orderFieldPatch.get(ord.id);
+            let dispatchesChanged = false;
+            const nextDispatches = (ord.dispatches || []).map((d) => {
+              const sPatch = d.created_sale_id ? saleFieldPatch.get(d.created_sale_id) : undefined;
+              if (!sPatch) return d;
+              dispatchesChanged = true;
+              return {
+                ...d,
+                ...(sPatch.fs_no !== undefined ? { fs_no: sPatch.fs_no || undefined } : {}),
+                ...(sPatch.wht_fs_no !== undefined ? { wht_fs_no: sPatch.wht_fs_no || undefined } : {}),
+              };
+            });
+
+            if (!ordPatch && !dispatchesChanged) return ord;
+            return {
+              ...ord,
+              ...(ordPatch?.fs_no !== undefined ? { fs_no: ordPatch.fs_no || undefined } : {}),
+              ...(ordPatch?.wht_fs_no !== undefined ? { wht_fs_no: ordPatch.wht_fs_no || undefined } : {}),
+              ...(dispatchesChanged ? { dispatches: nextDispatches } : {}),
+            };
+          })
+        );
+      }
+
+      if (manualFieldPatch.size > 0) {
+        setManualVatSales((prev) =>
+          prev.map((ms) => {
+            const patch = manualFieldPatch.get(ms.id);
+            if (!patch) return ms;
+            return {
+              ...ms,
+              ...(patch.fs_no !== undefined ? { fs_no: patch.fs_no || undefined } : {}),
+              ...(patch.wht_fs_no !== undefined ? { wht_fs_no: patch.wht_fs_no || undefined } : {}),
+            };
+          })
+        );
+      }
+
+      if (vatPurFieldPatch.size > 0) {
+        setVatPurchases((prev) =>
+          prev.map((vp) => {
+            const patch = vatPurFieldPatch.get(vp.id);
+            if (!patch) return vp;
+            return {
+              ...vp,
+              ...(patch.fs_no !== undefined ? { fs_no: patch.fs_no || undefined } : {}),
+              ...(patch.wht_fs_no !== undefined ? { wht_fs_no: patch.wht_fs_no || undefined } : {}),
+            };
+          })
+        );
+      }
+
+      const first = updates[0];
+      addAuditLog(
+        "Update Tax Ledger FS No",
+        "Tax Ledger",
+        `Updated ${updates.length} ${first.field === "wht_fs_no" ? "WHT" : "VAT"} FS number(s) (starting ${first.value || "empty"})`
+      );
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  // INTERNAL CASH <-> BANK, BANK <-> BANK TRANSFERS & DIRECT ACCOUNT DEPOSITS:
+  const addInternalTransfer = useCallback(
+    (input: Omit<InternalTransferRecord, "id" | "created_at">): boolean => {
+      const amount = Math.round((Number(input.amount) || 0) * 100) / 100;
+      if (amount <= 0) {
+        notifyError("Amount must be greater than 0.");
+        return false;
+      }
+      const isDeposit = input.entry_type === "deposit";
+      const toAccount = String(input.to_account || "").trim();
+      const fromAccount = isDeposit
+        ? String(input.from_account || "").trim() || EXTERNAL_DEPOSIT_SOURCE
+        : String(input.from_account || "").trim();
+
+      if (!toAccount) {
+        notifyError("Destination account is required.");
+        return false;
+      }
+      if (!isDeposit && !fromAccount) {
+        notifyError("Both source and destination accounts are required.");
+        return false;
+      }
+      if (!isDeposit && fromAccount.toLowerCase() === toAccount.toLowerCase()) {
+        notifyError("Source and destination accounts cannot be identical.");
+        return false;
+      }
+
+      const id = (isDeposit ? "dep-" : "itr-") + Math.random().toString(36).substring(2, 9);
+      const record: InternalTransferRecord = {
+        ...input,
+        id,
+        entry_type: isDeposit ? "deposit" : "transfer",
+        from_account: fromAccount,
+        to_account: toAccount,
+        amount,
+        reference_no: input.reference_no?.trim() || undefined,
+        notes: input.notes?.trim() || undefined,
+        created_at: new Date().toISOString(),
+      };
+      setInternalTransfers((prev) => [record, ...prev]);
+      if (isDeposit) {
+        addAuditLog(
+          "Account Deposit",
+          "Finance",
+          `Deposited Br ${amount.toLocaleString()} to ${record.to_account} (${record.from_account})`
+        );
+        notifySuccess(`Deposit of Br ${amount.toLocaleString()} recorded to ${record.to_account}.`);
+      } else {
+        addAuditLog(
+          "Internal Transfer",
+          "Finance",
+          `${record.from_account} -> ${record.to_account} (Br ${amount.toLocaleString()})`
+        );
+        notifySuccess(`Transfer of Br ${amount.toLocaleString()} recorded (${record.from_account} → ${record.to_account}).`);
+      }
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const updateInternalTransfer = useCallback(
+    (
+      id: string,
+      updates: Partial<Omit<InternalTransferRecord, "id" | "created_at">>
+    ): boolean => {
+      const existing = internalTransfers.find((t) => t.id === id);
+      if (!existing) {
+        notifyError("Transfer record not found.");
+        return false;
+      }
+      const nextAmount =
+        updates.amount !== undefined
+          ? Math.round((Number(updates.amount) || 0) * 100) / 100
+          : existing.amount;
+      if (nextAmount <= 0) {
+        notifyError("Amount must be greater than 0.");
+        return false;
+      }
+      const nextType = updates.entry_type ?? existing.entry_type;
+      const isDeposit = nextType === "deposit";
+      const toAccount = String(updates.to_account ?? existing.to_account ?? "").trim();
+      const fromAccount = isDeposit
+        ? String(updates.from_account ?? existing.from_account ?? "").trim() || EXTERNAL_DEPOSIT_SOURCE
+        : String(updates.from_account ?? existing.from_account ?? "").trim();
+
+      if (!toAccount) {
+        notifyError("Destination account is required.");
+        return false;
+      }
+      if (!isDeposit && !fromAccount) {
+        notifyError("Both source and destination accounts are required.");
+        return false;
+      }
+      if (!isDeposit && fromAccount.toLowerCase() === toAccount.toLowerCase()) {
+        notifyError("Source and destination accounts cannot be identical.");
+        return false;
+      }
+
+      const updated: InternalTransferRecord = {
+        ...existing,
+        ...updates,
+        id: existing.id,
+        created_at: existing.created_at,
+        entry_type: nextType,
+        from_account: fromAccount,
+        to_account: toAccount,
+        amount: nextAmount,
+        reference_no:
+          updates.reference_no !== undefined
+            ? updates.reference_no?.trim() || undefined
+            : existing.reference_no,
+        notes:
+          updates.notes !== undefined
+            ? updates.notes?.trim() || undefined
+            : existing.notes,
+      };
+
+      setInternalTransfers((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      addAuditLog(
+        "Update Internal Transfer",
+        "Finance",
+        `${updated.from_account} -> ${updated.to_account} (Br ${nextAmount.toLocaleString()})`
+      );
+      notifySuccess(`Transfer updated (${updated.from_account} → ${updated.to_account}).`);
+      return true;
+    },
+    [internalTransfers, addAuditLog]
+  );
+
+  const deleteInternalTransfer = useCallback(
+    (id: string): boolean => {
+      const found = internalTransfers.find((t) => t.id === id);
+      if (!found) return false;
+      setInternalTransfers((prev) => prev.filter((t) => t.id !== id));
+      const isDeposit = found.entry_type === "deposit";
+      addAuditLog(
+        isDeposit ? "Delete Account Deposit" : "Delete Internal Transfer",
+        "Finance",
+        `Removed ${isDeposit ? "deposit" : "transfer"} ${found.from_account} -> ${found.to_account} (${found.amount} ETB)`
+      );
+      notifySuccess(isDeposit ? "Deposit deleted." : "Internal transfer deleted.");
+      return true;
+    },
+    [internalTransfers, addAuditLog]
+  );
+
+  const hiddenBankStatementIds = useMemo(
+    () =>
+      Array.isArray(company.hidden_bank_statement_ids)
+        ? company.hidden_bank_statement_ids
+        : [],
+    [company.hidden_bank_statement_ids]
+  );
+
+  const hideBankStatementEntry = useCallback(
+    (entryId: string, summaryLabel?: string) => {
+      const cleanId = String(entryId || "").trim();
+      if (!cleanId) return;
+      setCompany((prev) => {
+        const existing = Array.isArray(prev.hidden_bank_statement_ids)
+          ? prev.hidden_bank_statement_ids
+          : [];
+        if (existing.includes(cleanId)) return prev;
+        const updated: CompanySettings = {
+          ...prev,
+          hidden_bank_statement_ids: [...existing, cleanId],
+        };
+        persistItem("company_settings", "default", updated);
+        return updated;
+      });
+      addAuditLog(
+        "Remove Bank Statement Entry",
+        "Finance",
+        `Removed bank statement line ${summaryLabel || cleanId} without changing paid status`
+      );
+      notifySuccess("Removed from Bank Statement without changing paid status.");
+    },
+    [persistItem, addAuditLog]
+  );
+
+  const hideBankStatementEntriesBulk = useCallback(
+    (entryIds: string[], summaryLabel?: string) => {
+      const cleanIds = Array.from(
+        new Set(entryIds.map((id) => String(id || "").trim()).filter(Boolean))
+      );
+      if (cleanIds.length === 0) return;
+      const existingSet = new Set(hiddenBankStatementIds);
+      const newIds = cleanIds.filter((id) => !existingSet.has(id));
+      if (newIds.length === 0) return;
+      setCompany((prev) => {
+        const existing = Array.isArray(prev.hidden_bank_statement_ids)
+          ? prev.hidden_bank_statement_ids
+          : [];
+        const prevSet = new Set(existing);
+        const toAdd = cleanIds.filter((id) => !prevSet.has(id));
+        if (toAdd.length === 0) return prev;
+        const updated: CompanySettings = {
+          ...prev,
+          hidden_bank_statement_ids: [...existing, ...toAdd],
+        };
+        persistItem("company_settings", "default", updated);
+        return updated;
+      });
+      addAuditLog(
+        "Bulk Remove Bank Statement Entries",
+        "Finance",
+        `Removed ${newIds.length} bank statement ${newIds.length === 1 ? "line" : "lines"}${
+          summaryLabel ? ` (${summaryLabel})` : ""
+        } without changing paid status`
+      );
+      notifySuccess(
+        `Removed ${newIds.length} ${newIds.length === 1 ? "entry" : "entries"} from Bank Statement without changing paid status.`
+      );
+    },
+    [hiddenBankStatementIds, persistItem, addAuditLog]
+  );
+
+  const restoreBankStatementEntry = useCallback(
+    (entryId: string) => {
+      const cleanId = String(entryId || "").trim();
+      if (!cleanId) return;
+      setCompany((prev) => {
+        const existing = Array.isArray(prev.hidden_bank_statement_ids)
+          ? prev.hidden_bank_statement_ids
+          : [];
+        if (!existing.includes(cleanId)) return prev;
+        const updated: CompanySettings = {
+          ...prev,
+          hidden_bank_statement_ids: existing.filter((id) => id !== cleanId),
+        };
+        persistItem("company_settings", "default", updated);
+        return updated;
+      });
+      notifySuccess("Bank statement entry restored.");
+    },
+    [persistItem]
+  );
+
+  const restoreAllBankStatementEntries = useCallback(() => {
+    setCompany((prev) => {
+      const updated: CompanySettings = {
+        ...prev,
+        hidden_bank_statement_ids: [],
+      };
+      persistItem("company_settings", "default", updated);
+      return updated;
+    });
+    notifySuccess("All removed bank statement entries restored.");
+  }, [persistItem]);
+
+  // PUMICE STOCK LEDGER ENTRIES (Opening Stock, Production Usage, Manual Adjustment):
+  const addPumiceStockEntry = useCallback(
+    (entry: {
+      date: string;
+      type: "Opening Stock" | "Production Usage" | "Adjustment";
+      quantity_trucks: number;
+      notes?: string;
+    }): boolean => {
+      const rawQty = Number(entry.quantity_trucks) || 0;
+      if (rawQty === 0) {
+        notifyError("Trucks / trips quantity cannot be zero.");
+        return false;
+      }
+      const signedQty =
+        entry.type === "Production Usage"
+          ? -Math.abs(rawQty)
+          : entry.type === "Opening Stock"
+          ? Math.abs(rawQty)
+          : rawQty;
+      const id = "ptx-" + Math.random().toString(36).substring(2, 9);
+      const tx: PumiceStockTransaction = {
+        id,
+        date: entry.date,
+        type: entry.type,
+        quantity_trucks: signedQty,
+        notes: entry.notes?.trim() || undefined,
+        created_at: new Date().toISOString(),
+      };
+      setPumiceTransactions((prev) => [tx, ...prev]);
+      addAuditLog(
+        `Pumice ${entry.type}`,
+        "Materials",
+        `${signedQty >= 0 ? "+" : ""}${signedQty} trucks (${entry.notes || entry.type})`
+      );
+      notifySuccess(`Pumice ${entry.type.toLowerCase()} recorded (${signedQty >= 0 ? "+" : ""}${signedQty} trucks).`);
+      return true;
+    },
+    [addAuditLog]
+  );
+
+  const deletePumiceStockEntry = useCallback(
+    (id: string): boolean => {
+      const found = pumiceTransactions.find((t) => t.id === id);
+      if (!found) return false;
+      if (found.type === "Purchase" && found.ref_id) {
+        notifyError("Delete the linked Pumice Purchase record instead.");
+        return false;
+      }
+      setPumiceTransactions((prev) => prev.filter((t) => t.id !== id));
+      addAuditLog("Delete Pumice Entry", "Materials", `Removed pumice ${found.type} (${found.quantity_trucks} trucks)`);
+      notifySuccess("Pumice stock entry deleted.");
+      return true;
+    },
+    [pumiceTransactions, addAuditLog]
   );
 
   // LABOUR:
@@ -5243,20 +7172,63 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
       const id = "lp-" + Math.random().toString(36).substring(2, 9);
+      const voucherNo = (input.voucher_no || "").trim() || getNextLabourVoucherCode(labourPayments);
       const record: LabourPayment = {
         ...input,
         id,
+        voucher_no: voucherNo,
         quantity_or_units: units,
         unit_rate: rate,
         total_amount: total,
         created_at: new Date().toISOString(),
       };
       setLabourPayments((prev) => [record, ...prev]);
-      addAuditLog("Labour Payment", "Finance", `Paid ${total} ETB to ${input.worker_name} for ${input.labour_rate_type}`);
-      notifySuccess(`Payment of ${total.toLocaleString()} ETB issued for ${input.labour_rate_type}.`);
+      addAuditLog("Labour Payment", "Finance", `Paid ${total} ETB (${voucherNo}) to ${input.worker_name} for ${input.labour_rate_type}`);
+      notifySuccess(`Payment of ${total.toLocaleString()} ETB issued (${voucherNo}).`);
       return true;
     },
-    [addAuditLog]
+    [labourPayments, addAuditLog]
+  );
+
+  const updateLabourPayment = useCallback(
+    (
+      id: string,
+      updates: Partial<Omit<LabourPayment, "id" | "created_at">>
+    ): boolean => {
+      const existing = labourPayments.find((lp) => lp.id === id);
+      if (!existing) {
+        notifyError("Labour payment record not found.");
+        return false;
+      }
+      const nextTotal =
+        updates.total_amount !== undefined
+          ? Math.round((Number(updates.total_amount) || 0) * 100) / 100
+          : existing.total_amount;
+      if (nextTotal <= 0) {
+        notifyError("Payment amount must be greater than 0.");
+        return false;
+      }
+      const updated: LabourPayment = {
+        ...existing,
+        ...updates,
+        id: existing.id,
+        created_at: existing.created_at,
+        total_amount: nextTotal,
+        worker_name:
+          updates.worker_name !== undefined
+            ? updates.worker_name.trim() || existing.worker_name
+            : existing.worker_name,
+      };
+      setLabourPayments((prev) => prev.map((lp) => (lp.id === id ? updated : lp)));
+      addAuditLog(
+        "Edit Labour Payment",
+        "Finance",
+        `Updated labour voucher ${updated.voucher_no || id} (${updated.worker_name}): Br ${nextTotal.toLocaleString()}`
+      );
+      notifySuccess("Labour payment updated.");
+      return true;
+    },
+    [labourPayments, addAuditLog]
   );
 
   const deleteLabourPayment = useCallback(
@@ -5266,6 +7238,178 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       return true;
     },
     []
+  );
+
+  const deleteReceiptsAndPaymentsBulk = useCallback(
+    (
+      items: Array<{
+        kind: "customer-receipt" | "supplier-payment" | "expense" | "labour-payment" | "tax-settlement";
+        id: string;
+      }>
+    ): boolean => {
+      if (!Array.isArray(items) || items.length === 0) return false;
+
+      const customerIds = new Set<string>();
+      const supplierIds = new Set<string>();
+      const expenseIds = new Set<string>();
+      const labourIds = new Set<string>();
+      const taxIds = new Set<string>();
+
+      for (const item of items) {
+        if (!item?.id) continue;
+        if (item.kind === "customer-receipt") customerIds.add(item.id);
+        else if (item.kind === "supplier-payment") supplierIds.add(item.id);
+        else if (item.kind === "expense") expenseIds.add(item.id);
+        else if (item.kind === "labour-payment") labourIds.add(item.id);
+        else if (item.kind === "tax-settlement") taxIds.add(item.id);
+      }
+
+      let deletedCount = 0;
+
+      if (customerIds.size > 0) {
+        const removedCustomer = payments.filter((p) => customerIds.has(p.id));
+        if (removedCustomer.length > 0) {
+          deletedCount += removedCustomer.length;
+          const nextPayments = payments.filter((p) => !customerIds.has(p.id));
+          setPayments(nextPayments);
+          const affectedSaleIds = new Set(removedCustomer.map((p) => p.sale_id).filter(Boolean));
+          if (affectedSaleIds.size > 0) {
+            const saleTotals = new Map<string, number>();
+            affectedSaleIds.forEach((sid) => {
+              const total =
+                Math.round(
+                  nextPayments
+                    .filter((p) => p.sale_id === sid)
+                    .reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100
+                ) / 100;
+              saleTotals.set(sid, total);
+            });
+            setOrders((prev) =>
+              prev.map((ord) => {
+                if (!ord.dispatches?.some((d) => d.created_sale_id && affectedSaleIds.has(d.created_sale_id))) {
+                  return ord;
+                }
+                return {
+                  ...ord,
+                  dispatches: ord.dispatches.map((d) =>
+                    d.created_sale_id && affectedSaleIds.has(d.created_sale_id)
+                      ? { ...d, paid_amount: saleTotals.get(d.created_sale_id) ?? 0 }
+                      : d
+                  ),
+                };
+              })
+            );
+          }
+        }
+      }
+
+      if (supplierIds.size > 0) {
+        const removedSupplier = supplierPayments.filter((sp) => supplierIds.has(sp.id));
+        if (removedSupplier.length > 0) {
+          deletedCount += removedSupplier.length;
+          const nextSupplierPayments = supplierPayments.filter((sp) => !supplierIds.has(sp.id));
+          setSupplierPayments(nextSupplierPayments);
+          const affectedPurchaseIds = new Set(
+            removedSupplier.map((sp) => sp.purchase_id).filter((pid): pid is string => Boolean(pid))
+          );
+          if (affectedPurchaseIds.size > 0) {
+            const purchaseTotals = new Map<string, number>();
+            affectedPurchaseIds.forEach((pid) => {
+              const sum =
+                Math.round(
+                  nextSupplierPayments
+                    .filter((sp) => sp.purchase_id === pid)
+                    .reduce((s, sp) => s + (Number(sp.amount) || 0), 0) * 100
+                ) / 100;
+              purchaseTotals.set(pid, sum);
+            });
+            setMaterialPurchases((prev) =>
+              prev.map((mp) => {
+                if (!affectedPurchaseIds.has(mp.id)) return mp;
+                const sumForPurchase = purchaseTotals.get(mp.id) ?? 0;
+                const status: "Paid" | "Partial" | "Credit" =
+                  mp.total_price - sumForPurchase <= 0.01
+                    ? "Paid"
+                    : sumForPurchase > 0
+                    ? "Partial"
+                    : "Credit";
+                return { ...mp, paid_amount: sumForPurchase, payment_status: status };
+              })
+            );
+            setPumicePurchases((prev) =>
+              prev.map((pp) => {
+                if (!affectedPurchaseIds.has(pp.id)) return pp;
+                const sumForPurchase = purchaseTotals.get(pp.id) ?? 0;
+                const status: "Paid" | "Partial" | "Credit" =
+                  pp.total_price - sumForPurchase <= 0.01
+                    ? "Paid"
+                    : sumForPurchase > 0
+                    ? "Partial"
+                    : "Credit";
+                return { ...pp, paid_amount: sumForPurchase, payment_status: status };
+              })
+            );
+          }
+        }
+      }
+
+      if (expenseIds.size > 0) {
+        const removedExpenses = expenses.filter((e) => expenseIds.has(e.id));
+        if (removedExpenses.length > 0) {
+          deletedCount += removedExpenses.length;
+          setExpenses((prev) => prev.filter((e) => !expenseIds.has(e.id)));
+          const linkedVatIds = new Set(
+            removedExpenses.map((e) => e.linked_vat_purchase_id).filter((id): id is string => Boolean(id))
+          );
+          if (linkedVatIds.size > 0) {
+            setVatPurchases((prev) =>
+              prev.map((vp) => {
+                if (!linkedVatIds.has(vp.id)) return vp;
+                const clearReturn =
+                  Boolean(vp.linked_expense_id) && expenseIds.has(vp.linked_expense_id!);
+                const clearPurchase =
+                  Boolean(vp.linked_purchase_expense_id) &&
+                  expenseIds.has(vp.linked_purchase_expense_id!);
+                return {
+                  ...vp,
+                  ...(clearReturn ? { linked_expense_id: undefined } : {}),
+                  ...(clearPurchase
+                    ? { linked_purchase_expense_id: undefined, is_expense: false }
+                    : {}),
+                };
+              })
+            );
+          }
+        }
+      }
+
+      if (labourIds.size > 0) {
+        const removedLabour = labourPayments.filter((lp) => labourIds.has(lp.id));
+        if (removedLabour.length > 0) {
+          deletedCount += removedLabour.length;
+          setLabourPayments((prev) => prev.filter((lp) => !labourIds.has(lp.id)));
+        }
+      }
+
+      if (taxIds.size > 0) {
+        const removedTax = taxSettlements.filter((s) => taxIds.has(s.id));
+        if (removedTax.length > 0) {
+          deletedCount += removedTax.length;
+          setTaxSettlements((prev) => prev.filter((s) => !taxIds.has(s.id)));
+        }
+      }
+
+      if (deletedCount === 0) return false;
+
+      addAuditLog(
+        "Bulk Delete Receipts & Payments",
+        "Finance",
+        `Deleted ${deletedCount} receipt/payment entry${deletedCount === 1 ? "" : " entries"}`
+      );
+      notifySuccess(`Deleted ${deletedCount} entr${deletedCount === 1 ? "y" : "ies"}.`);
+      return true;
+    },
+    [payments, supplierPayments, expenses, labourPayments, taxSettlements, addAuditLog]
   );
 
   // CUSTOMERS (case-insensitive & space-normalized deduplication):
@@ -5401,39 +7545,56 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         })
       );
 
-      // Sync saved Proforma invoices in localStorage so quotations reflect updated customer info
-      try {
-        const rawPro = localStorage.getItem("fiseha_proforma_invoices_v1");
-        if (rawPro) {
-          const parsedPro = JSON.parse(rawPro);
-          if (Array.isArray(parsedPro)) {
-            let changed = false;
-            const syncedPro = parsedPro.map((p: any) => {
-              const matches =
-                p.customer_id === id || (oldNameKey && normalizeEntityKey(p.customer_name) === oldNameKey);
-              if (!matches) return p;
-              changed = true;
-              const shouldUpdateLoc =
-                c.address !== undefined &&
-                (!p.delivery_location?.trim() ||
-                  (oldAddressKey && normalizeEntityKey(p.delivery_location) === oldAddressKey));
-              return {
-                ...p,
-                customer_id: id,
-                ...(nextName ? { customer_name: nextName } : {}),
-                ...(c.phone !== undefined ? { customer_phone: nextPhone || undefined } : {}),
-                ...(c.tin !== undefined ? { customer_tin: nextTin } : {}),
-                ...(shouldUpdateLoc ? { delivery_location: nextAddress } : {}),
-              };
-            });
-            if (changed) {
-              localStorage.setItem("fiseha_proforma_invoices_v1", JSON.stringify(syncedPro));
-            }
-          }
-        }
-      } catch {
-        // ignore storage parse errors
-      }
+      // Sync centralized Proforma Invoices, Official Letters, and Supply Agreements state
+      setProformaInvoices((prev) =>
+        prev.map((p) => {
+          const matches =
+            p.customer_id === id || (oldNameKey && normalizeEntityKey(p.customer_name) === oldNameKey);
+          if (!matches) return p;
+          const shouldUpdateLoc =
+            c.address !== undefined &&
+            (!p.delivery_location?.trim() ||
+              (oldAddressKey && normalizeEntityKey(p.delivery_location) === oldAddressKey));
+          return {
+            ...p,
+            customer_id: id,
+            ...(nextName ? { customer_name: nextName } : {}),
+            ...(c.phone !== undefined ? { customer_phone: nextPhone || undefined } : {}),
+            ...(c.tin !== undefined ? { customer_tin: nextTin } : {}),
+            ...(shouldUpdateLoc ? { delivery_location: nextAddress } : {}),
+          };
+        })
+      );
+
+      setOfficialLetters((prev) =>
+        prev.map((l) => {
+          const matches =
+            (l as any).customer_id === id ||
+            (oldNameKey && normalizeEntityKey(l.recipient_name) === oldNameKey);
+          if (!matches) return l;
+          return {
+            ...l,
+            ...(nextName ? { recipient_name: nextName } : {}),
+            ...(c.address !== undefined && nextAddress ? { recipient_address: nextAddress } : {}),
+          };
+        })
+      );
+
+      setSupplyAgreements((prev) =>
+        prev.map((a) => {
+          const matches =
+            a.customer_id === id || (oldNameKey && normalizeEntityKey(a.customer_name) === oldNameKey);
+          if (!matches) return a;
+          return {
+            ...a,
+            customer_id: id,
+            ...(nextName ? { customer_name: nextName } : {}),
+            ...(c.phone !== undefined ? { customer_phone: nextPhone } : {}),
+            ...(c.tin !== undefined ? { customer_tin: nextTin } : {}),
+            ...(c.address !== undefined ? { customer_address: nextAddress } : {}),
+          };
+        })
+      );
 
       addAuditLog(
         "Edit Customer",
@@ -5569,7 +7730,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const backupData = useCallback((): string => {
     const extras = collectBackupExtras();
     const bundle = {
-      version: "1.1",
+      version: "1.2",
       timestamp: new Date().toISOString(),
       company,
       machines,
@@ -5585,9 +7746,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       cementTransactions,
       cementOtherUses,
       hcbTransactions,
+      hcbValuationRates,
       expenses,
       labourRates,
       labourPayments,
+      vatPurchases,
+      payrollTaxes,
+      taxSettlements,
+      manualVatSales,
+      internalTransfers,
+      pumiceTransactions,
+      proformaInvoices,
+      officialLetters,
+      supplyAgreements,
       auditLogs,
       extras,
     };
@@ -5607,52 +7778,77 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     cementTransactions,
     cementOtherUses,
     hcbTransactions,
+    hcbValuationRates,
     expenses,
     labourRates,
     labourPayments,
+    vatPurchases,
+    payrollTaxes,
+    taxSettlements,
+    manualVatSales,
+    internalTransfers,
+    pumiceTransactions,
+    proformaInvoices,
+    officialLetters,
+    supplyAgreements,
     auditLogs,
   ]);
 
-  const restoreData = useCallback((jsonStr: string): boolean => {
-    try {
-      const bundle = JSON.parse(jsonStr);
-      if (!bundle || typeof bundle !== "object") throw new Error("Invalid JSON format");
-      if (bundle.company) setCompany(bundle.company);
-      if (bundle.machines) setMachines(bundle.machines);
-      if (bundle.hcbTypes) setHcbTypes(bundle.hcbTypes);
-      if (bundle.customers) setCustomers(bundle.customers);
-      if (bundle.orders) setOrders(bundle.orders);
-      if (bundle.productions) setProductions(bundle.productions);
-      if (bundle.sales) setSales(bundle.sales);
-      if (bundle.payments) setPayments(bundle.payments);
-      if (bundle.materialPurchases) setMaterialPurchases(bundle.materialPurchases);
-      if (bundle.pumicePurchases) setPumicePurchases(bundle.pumicePurchases);
-      if (bundle.supplierPayments) setSupplierPayments(bundle.supplierPayments);
-      if (bundle.cementTransactions) setCementTransactions(bundle.cementTransactions);
-      if (bundle.cementOtherUses) setCementOtherUses(bundle.cementOtherUses);
-      if (bundle.hcbTransactions) setHcbTransactions(bundle.hcbTransactions);
-      if (bundle.expenses) setExpenses(bundle.expenses);
-      if (bundle.labourRates) setLabourRates(bundle.labourRates);
-      if (bundle.labourPayments) setLabourPayments(bundle.labourPayments);
-      if (bundle.auditLogs) setAuditLogs(bundle.auditLogs);
-      const restoredExtras = restoreBackupExtras(bundle as Record<string, unknown>);
-      if (restoredExtras.hcbValuationRates) {
-        setHcbValuationRates(restoredExtras.hcbValuationRates as Record<string, number>);
+  const restoreData = useCallback(
+    (jsonStr: string): boolean => {
+      try {
+        const bundle = JSON.parse(jsonStr);
+        if (!bundle || typeof bundle !== "object") throw new Error("Invalid JSON format");
+
+        // Save automatic checkpoint before overwriting state
+        if (latestDataRef.current) {
+          saveAutoSnapshot("Before JSON restore", latestDataRef.current);
+        }
+
+        applyLoadedPayload(bundle);
+        const restoredExtras = restoreBackupExtras(bundle as Record<string, unknown>);
+        clearAllDrafts();
+        if (restoredExtras.hcbValuationRates) {
+          setHcbValuationRates(restoredExtras.hcbValuationRates as Record<string, number>);
+        }
+
+        const normalized = normalizeLoadedPayload(bundle);
+        if (normalized) {
+          const flushed = {
+            ...normalized,
+            hcbValuationRates:
+              (restoredExtras.hcbValuationRates as Record<string, number> | undefined) ||
+              normalized.hcbValuationRates ||
+              hcbValuationRates,
+          };
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(flushed));
+          } catch {}
+          if (desktopBridge.isDesktop()) {
+            desktopBridge.saveAllData(flushed).catch(() => {});
+          }
+        }
+
+        addAuditLog("Restore Backup", "System", "Restored database cleanly from JSON backup.");
+        notifySuccess("Database restored successfully from backup.");
+        return true;
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : "Failed to parse backup";
+        notifyError("Restore failed: " + msg);
+        return false;
       }
-      notifySuccess("Database restored successfully from backup.");
-      return true;
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : "Failed to parse backup";
-      notifyError("Restore failed: " + msg);
-      return false;
-    }
-  }, []);
+    },
+    [applyLoadedPayload, hcbValuationRates, addAuditLog]
+  );
 
   const resetToDemo = useCallback(() => {
     seedDemoData();
   }, [seedDemoData]);
 
   const resetDashboardNumbers = useCallback(() => {
+    if (latestDataRef.current) {
+      saveAutoSnapshot("Before dashboard reset", latestDataRef.current);
+    }
     setProductions([]);
     setSales([]);
     setPayments([]);
@@ -5664,11 +7860,21 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     setHcbTransactions([]);
     setExpenses([]);
     setLabourPayments([]);
+    setVatPurchases([]);
+    setPayrollTaxes([]);
+    setTaxSettlements([]);
+    setManualVatSales([]);
+    setInternalTransfers([]);
+    setPumiceTransactions([]);
     addAuditLog("Reset Dashboard", "System", "All dashboard figures, stock counts, and transactions reset to zero.");
     notifySuccess("All numbers in dashboard have been reset to 0.");
   }, [addAuditLog]);
 
   const clearAllData = useCallback(() => {
+    if (latestDataRef.current) {
+      saveAutoSnapshot("Before clear all data", latestDataRef.current);
+    }
+
     setCustomers([]);
     setOrders([]);
     setProductions([]);
@@ -5682,7 +7888,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     setHcbTransactions([]);
     setExpenses([]);
     setLabourPayments([]);
+    setVatPurchases([]);
+    setPayrollTaxes([]);
+    setTaxSettlements([]);
+    setManualVatSales([]);
+    setInternalTransfers([]);
+    setPumiceTransactions([]);
+    setProformaInvoices([]);
+    setOfficialLetters([]);
+    setSupplyAgreements([]);
     setAuditLogs([]);
+
+    clearAllBackupExtras();
+    clearAllDrafts();
 
     const emptyData = {
       company,
@@ -5702,6 +7920,15 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       expenses: [],
       labourRates,
       labourPayments: [],
+      vatPurchases: [],
+      payrollTaxes: [],
+      taxSettlements: [],
+      manualVatSales: [],
+      internalTransfers: [],
+      pumiceTransactions: [],
+      proformaInvoices: [],
+      officialLetters: [],
+      supplyAgreements: [],
       auditLogs: [],
       hcbValuationRates,
     };
@@ -5709,6 +7936,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(emptyData));
     } catch {}
+    if (desktopBridge.isDesktop()) {
+      desktopBridge.saveAllData(emptyData).catch(() => {});
+    }
 
     addAuditLog("Clear All Data", "System", "All factory records, customer accounts, and operational data cleared.");
     notifySuccess("All factory data and inputs have been cleared successfully.");
@@ -5738,13 +7968,19 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         createProduction,
         updateProduction,
         deleteProduction,
+        deleteProductionsBulk,
         sales,
         payments,
         createSale,
         updateSale,
         addPaymentToSale,
+        updateCustomerPayment,
+        updateCustomerPaymentGroup,
+        deleteCustomerPayment,
         recordCustomerAccountPayment,
+        convertDeliveryInvoicesToTaxSales,
         deleteSale,
+        deleteSalesBulk,
         orders,
         createCustomerOrder,
         setOrderPrice,
@@ -5776,8 +8012,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         paySupplierBalance,
         payPumicePurchase,
         payPumiceVendorBalance,
+        updateSupplierPayment,
+        updateSupplierPaymentGroup,
+        deleteSupplierPayment,
         deleteMaterialPurchase,
+        deleteMaterialPurchasesBulk,
         deletePumicePurchase,
+        deletePumicePurchasesBulk,
         cementTransactions,
         cementOtherUses,
         addCementOtherUse,
@@ -5785,6 +8026,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         hcbTransactions,
         expenses,
         addExpense,
+        updateExpense,
         deleteExpense,
         labourRates,
         updateLabourRate,
@@ -5793,7 +8035,46 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         resetLabourRatesToDefault,
         labourPayments,
         addLabourPayment,
+        updateLabourPayment,
         deleteLabourPayment,
+        deleteReceiptsAndPaymentsBulk,
+        vatPurchases,
+        addVatPurchase,
+        updateVatPurchase,
+        deleteVatPurchase,
+        payrollTaxes,
+        addPayrollTax,
+        togglePayrollTaxStatus,
+        deletePayrollTax,
+        taxSettlements,
+        addTaxSettlement,
+        updateTaxSettlement,
+        deleteTaxSettlement,
+        manualVatSales,
+        addManualVatSale,
+        updateManualVatSale,
+        deleteManualVatSale,
+        updateTaxLedgerFsNumbers,
+        internalTransfers,
+        addInternalTransfer,
+        updateInternalTransfer,
+        deleteInternalTransfer,
+        hiddenBankStatementIds,
+        hideBankStatementEntry,
+        hideBankStatementEntriesBulk,
+        restoreBankStatementEntry,
+        restoreAllBankStatementEntries,
+        pumiceTransactions,
+        pumiceStockTrucks,
+        pumiceStockSummary,
+        addPumiceStockEntry,
+        deletePumiceStockEntry,
+        proformaInvoices,
+        setProformaInvoices,
+        officialLetters,
+        setOfficialLetters,
+        supplyAgreements,
+        setSupplyAgreements,
         auditLogs,
         addAuditLog,
         cementStockBags,

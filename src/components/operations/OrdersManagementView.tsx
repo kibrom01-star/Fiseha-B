@@ -1,15 +1,30 @@
 import React, { useState, useMemo, useEffect } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { formatCurrency, formatDateWithDay, getNextCustomerInvoiceNumber, getNextSequentialCode, isoDate, todayISO } from "../../lib/format";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import {
+  formatCurrency,
+  formatDateWithDay,
+  getNextCustomerInvoiceNumber,
+  getNextFsNumber,
+  getCustomerInvoicePrefix,
+  toGdnDocumentNumber,
+  getNextSequentialCode,
+  isoDate,
+  todayISO,
+  calculateSaleTaxBreakdown,
+  isBeforeVatWhtEligible,
+  WHT_BEFORE_VAT_THRESHOLD,
+  normalizeEntityKey,
+} from "../../lib/format";
 import { notifyError } from "../../lib/notify";
 import { useData } from "../../context/DataContext";
-import type { CustomerOrder, OrderDispatch, OrderStatus } from "../../types";
+import type { CustomerOrder, OrderDispatch, OrderStatus, PaymentMethod, ProformaInvoice } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import { AutocompleteInput } from "../common/AutocompleteInput";
 import { LoadedByField } from "../common/LoadedByField";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
 import { getLastLoadedBy } from "../../lib/loadedByHistory";
 import { buildSavedCustomerSuggestions, type SavedCustomerSuggestion } from "../../lib/entitySuggestions";
 import { DeliveryInvoiceModal, type DeliveryInvoiceData } from "./DeliveryInvoiceModal";
@@ -26,10 +41,12 @@ import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function OrdersManagementView() {
   const navigate = useNavigate();
+  const location = useLocation();
   const {
     company,
     orders = [],
     sales = [],
+    manualVatSales = [],
     customers = [],
     hcbTypes = [],
     machines = [],
@@ -44,6 +61,11 @@ export function OrdersManagementView() {
 
   const [activeInvoice, setActiveInvoice] = useState<DeliveryInvoiceData | null>(null);
 
+  const suggestedFsNo = useMemo(
+    () => getNextFsNumber(sales, orders, manualVatSales),
+    [sales, orders, manualVatSales]
+  );
+
   // Active filter tab
   const [statusFilter, setStatusFilter] = useState<string>("outstanding");
   const [search, setSearch] = useState("");
@@ -55,6 +77,7 @@ export function OrdersManagementView() {
   const [itemPriceInputs, setItemPriceInputs] = useState<Record<string, number | "">>({});
   const [ownerNotesInput, setOwnerNotesInput] = useState<string>("");
   const [priceWithVat, setPriceWithVat] = useState<boolean>(false);
+  const [priceWithWht, setPriceWithWht] = useState<boolean>(false);
 
   // Dispatch Truck Modal State (supports 1 or multiple block types in 1 trip)
   interface DispatchLineDraft {
@@ -105,6 +128,12 @@ export function OrdersManagementView() {
   const [dispatchNotes, setDispatchNotes] = useState<string>(
     () => (initialDispatchDraft?.isOpen ? initialDispatchDraft?.data?.dispatchNotes || "" : "")
   );
+  const [dispatchWithWht, setDispatchWithWht] = useState<boolean>(
+    () => Boolean(initialDispatchDraft?.isOpen && initialDispatchDraft?.data?.dispatchWithWht)
+  );
+  const [dispatchHasTaxAttachment, setDispatchHasTaxAttachment] = useState<boolean>(
+    () => Boolean(initialDispatchDraft?.isOpen && initialDispatchDraft?.data?.dispatchHasTaxAttachment)
+  );
 
   useEffect(() => {
     const handleHydrated = () => {
@@ -148,6 +177,8 @@ export function OrdersManagementView() {
         dispatchLoadingStatus,
         dispatchLoadedBy,
         dispatchNotes,
+        dispatchWithWht,
+        dispatchHasTaxAttachment,
       },
       {
         isOpen: true,
@@ -167,6 +198,8 @@ export function OrdersManagementView() {
     dispatchLoadingStatus,
     dispatchLoadedBy,
     dispatchNotes,
+    dispatchWithWht,
+    dispatchHasTaxAttachment,
   ]);
 
   const closeDispatchModal = () => {
@@ -225,7 +258,8 @@ export function OrdersManagementView() {
       },
     ]);
     setDispatchDate(todayISO());
-    setDispatchFsNo("");
+    const initialHasAttachment = Boolean(order.with_vat && order.has_tax_attachment !== false);
+    setDispatchFsNo(initialHasAttachment ? (order.fs_no?.trim() || suggestedFsNo) : "");
     setDispatchTruckPlate("");
     setDispatchDriverName("");
     setDispatchDispatcherName("Rozi");
@@ -233,6 +267,8 @@ export function OrdersManagementView() {
     setDispatchLoadingStatus("Not Loaded by Labour");
     setDispatchLoadedBy(getLastLoadedBy({ sales, orders }));
     setDispatchNotes("");
+    setDispatchWithWht(Boolean(order.with_vat && order.with_wht));
+    setDispatchHasTaxAttachment(initialHasAttachment);
   };
 
   const handleOpenEditDispatch = (order: CustomerOrder, dispatch: OrderDispatch) => {
@@ -257,6 +293,10 @@ export function OrdersManagementView() {
     setDispatchLoadingStatus(dispatch.loading_status || "Not Loaded by Labour");
     setDispatchLoadedBy(dispatch.loaded_by || "Abebe & Team (Labour Loading Crew)");
     setDispatchNotes(dispatch.notes || "");
+    setDispatchWithWht(Boolean((dispatch.with_vat ?? order.with_vat) && (dispatch.with_wht ?? order.with_wht)));
+    setDispatchHasTaxAttachment(
+      Boolean((dispatch.with_vat ?? order.with_vat) && (dispatch.has_tax_attachment ?? order.has_tax_attachment) !== false)
+    );
   };
 
   const handleAddDispatchLine = () => {
@@ -334,6 +374,18 @@ export function OrdersManagementView() {
       };
     });
 
+    const dispatchWithVat = Boolean(editingDispatch?.with_vat ?? dispatchOrder.with_vat);
+    const tripGrossTotal = resolvedItems.reduce(
+      (sum, it) => sum + it.quantity * (Number(it.unit_price) || 0),
+      0
+    );
+    const dispatchTaxBreakdown = calculateSaleTaxBreakdown(
+      tripGrossTotal,
+      dispatchWithVat,
+      Boolean(dispatchWithVat && dispatchWithWht)
+    );
+    const effectiveDispatchWithWht = dispatchTaxBreakdown.whtAmount > 0;
+
     const openSavedDispatchInvoice = (invoiceNo: string, tripNumber: number, excludeDispatchId?: string) => {
       const projectedOrder = projectOrderAfterDispatch(dispatchOrder, resolvedItems, excludeDispatchId);
       const orderProgressByType = projectedOrder
@@ -344,10 +396,6 @@ export function OrdersManagementView() {
           )
         : undefined;
       const primaryHcb = hcbTypes.find((h) => h.id === primaryLine.hcb_type_id);
-      const tripTotalAmount = resolvedItems.reduce(
-        (sum, it) => sum + it.quantity * (Number(it.unit_price) || 0),
-        0
-      );
       const remainingQty = projectedOrder
         ? Math.max(0, (Number(projectedOrder.quantity) || 0) - (Number(projectedOrder.dispatched_quantity) || 0))
         : undefined;
@@ -373,7 +421,11 @@ export function OrdersManagementView() {
         hcbDescription: primaryHcb?.description,
         quantity: totalQty,
         unitPrice: resolvedItems[0]?.unit_price || dispatchOrder.unit_price || 34,
-        totalPrice: tripTotalAmount,
+        totalPrice: dispatchTaxBreakdown.netTotal,
+        grossTotal: dispatchTaxBreakdown.grossTotal,
+        withVat: dispatchWithVat,
+        withWht: effectiveDispatchWithWht,
+        whtAmount: dispatchTaxBreakdown.whtAmount,
         items: resolvedItems.map((li) => {
           const t = hcbTypes.find((h) => h.id === li.hcb_type_id);
           const m = machines.find((x: { id: string; code: string }) => x.id === li.machine_id);
@@ -405,6 +457,9 @@ export function OrdersManagementView() {
         hcb_type_id: primaryLine.hcb_type_id,
         quantity: totalQty,
         items: resolvedItems,
+        with_vat: dispatchWithVat,
+        has_tax_attachment: dispatchWithVat ? dispatchHasTaxAttachment : undefined,
+        with_wht: effectiveDispatchWithWht,
         fs_no: dispatchFsNo.trim(),
         truck_plate: dispatchTruckPlate.trim(),
         driver_name: dispatchDriverName.trim(),
@@ -417,7 +472,9 @@ export function OrdersManagementView() {
       if (ok) {
         if (shouldPrint) {
           const tripNo = editingDispatch.trip_number || 1;
-          const invNo = editingDispatch.sale_invoice_no || `DSP-${tripNo}`;
+          const invNo =
+            toGdnDocumentNumber(editingDispatch.sale_invoice_no) ||
+            `${getCustomerInvoicePrefix(dispatchOrder.customer_name, customers)}-${String(tripNo).padStart(3, "0")}`;
           openSavedDispatchInvoice(invNo, tripNo, editingDispatch.id);
         }
         closeDispatchModal();
@@ -427,9 +484,13 @@ export function OrdersManagementView() {
 
     const nextTripNumber = getNextTripNumber(dispatchOrder.dispatches);
     const nextInvoiceNo = getNextCustomerInvoiceNumber(
-      sales.map((s) => s.invoice_no),
+      [
+        ...sales.map((s) => s.invoice_no),
+        ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+      ],
       dispatchOrder.customer_name,
-      3
+      3,
+      customers
     );
 
     const ok = dispatchOrderLoad(dispatchOrder.id, {
@@ -438,6 +499,9 @@ export function OrdersManagementView() {
       hcb_type_id: primaryLine.hcb_type_id,
       quantity: totalQty,
       items: resolvedItems,
+      with_vat: dispatchWithVat,
+      has_tax_attachment: dispatchWithVat ? dispatchHasTaxAttachment : undefined,
+      with_wht: effectiveDispatchWithWht,
       fs_no: dispatchFsNo.trim() || undefined,
       truck_plate: dispatchTruckPlate.trim(),
       driver_name: dispatchDriverName.trim(),
@@ -481,9 +545,12 @@ export function OrdersManagementView() {
     loading_status: "Not Loaded by Labour" as "Loaded by Labour" | "Not Loaded by Labour",
     customer_notes: "",
     paid_amount: "" as number | "",
-    payment_method: "" as "Cash" | "Transfer" | "",
+    payment_method: "" as PaymentMethod | "",
     owner_notes: "",
     with_vat: false,
+    has_tax_attachment: false,
+    with_wht: false,
+    fs_no: "",
   });
 
   const initialOrderDraft = useMemo(() => loadDraft<any>("order_form"), []);
@@ -509,9 +576,12 @@ export function OrdersManagementView() {
     loading_status: "Loaded by Labour" | "Not Loaded by Labour";
     customer_notes: string;
     paid_amount: number | "";
-    payment_method: "Cash" | "Transfer" | "";
+    payment_method: PaymentMethod | "";
     owner_notes: string;
     with_vat: boolean;
+    has_tax_attachment: boolean;
+    with_wht: boolean;
+    fs_no: string;
   }>(() => initialOrderDraft?.data?.newOrderForm || makeEmptyOrderForm());
 
   useEffect(() => {
@@ -562,6 +632,56 @@ export function OrdersManagementView() {
     setCreateModalOpen(true);
   };
 
+  useEffect(() => {
+    const proforma = (location.state as { fromProforma?: ProformaInvoice } | null)?.fromProforma;
+    if (!proforma) return;
+
+    const matchedCust = customers.find(
+      (c) =>
+        (proforma.customer_id && c.id === proforma.customer_id) ||
+        normalizeEntityKey(c.name) === normalizeEntityKey(proforma.customer_name)
+    );
+
+    const mappedItems = (proforma.items || []).map((it) => {
+      let resolvedTypeId = it.hcb_type_id || "";
+      if (!resolvedTypeId && it.description) {
+        const descLower = it.description.toLowerCase();
+        const byCode = hcbTypes.find((h) => descLower.includes(h.code.toLowerCase()));
+        if (byCode) resolvedTypeId = byCode.id;
+      }
+      return {
+        hcb_type_id: resolvedTypeId || hcbTypes[0]?.id || "",
+        quantity: it.quantity ? Number(it.quantity) : ("" as const),
+        unit_price: it.unit_price ? Number(it.unit_price) : ("" as const),
+        dispatched_quantity: 0,
+      };
+    });
+
+    setEditingOrderId(null);
+    setOrderDraftRecovered(false);
+    setNewOrderPaymentType("unpaid");
+    setNewOrderForm({
+      ...makeEmptyOrderForm(),
+      customer_id: matchedCust?.id || proforma.customer_id || "",
+      customer_name: matchedCust?.name || proforma.customer_name || "",
+      customer_phone: proforma.customer_phone || matchedCust?.phone || "",
+      customer_tin: proforma.customer_tin || matchedCust?.tin || "",
+      customer_account_type: matchedCust?.account_type || "Corporate",
+      delivery_location: proforma.delivery_location || matchedCust?.address || "",
+      items: mappedItems.length > 0 ? mappedItems : [makeDefaultOrderItem()],
+      with_vat: Boolean((proforma.total_vat_15 || 0) > 0),
+      with_wht: false,
+      customer_notes: [
+        `Converted from Proforma ${proforma.proforma_no}`,
+        proforma.notes || "",
+      ]
+        .filter(Boolean)
+        .join(" — "),
+    });
+    setCreateModalOpen(true);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.state, location.pathname, customers, hcbTypes, navigate]);
+
   const handleOpenEditOrder = (order: CustomerOrder) => {
     setEditingOrderId(order.id);
     setOrderDraftRecovered(false);
@@ -609,6 +729,9 @@ export function OrdersManagementView() {
       payment_method: order.payment_method || "Cash",
       owner_notes: order.owner_notes || "",
       with_vat: Boolean(order.with_vat),
+      has_tax_attachment: Boolean(order.with_vat && order.has_tax_attachment !== false),
+      with_wht: Boolean(order.with_vat && order.with_wht),
+      fs_no: order.fs_no || "",
     });
     setCreateModalOpen(true);
   };
@@ -639,7 +762,7 @@ export function OrdersManagementView() {
     [newOrderForm.items]
   );
 
-  const createOrderTotalVal = useMemo(
+  const createOrderGrossVal = useMemo(
     () =>
       newOrderForm.items.reduce(
         (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price) || 0),
@@ -647,6 +770,17 @@ export function OrdersManagementView() {
       ),
     [newOrderForm.items]
   );
+
+  const createOrderTaxBreakdown = useMemo(
+    () =>
+      calculateSaleTaxBreakdown(
+        createOrderGrossVal,
+        newOrderForm.with_vat,
+        newOrderForm.with_wht
+      ),
+    [createOrderGrossVal, newOrderForm.with_vat, newOrderForm.with_wht]
+  );
+  const createOrderTotalVal = createOrderTaxBreakdown.netTotal;
 
   const handleAddNewOrderItem = () => {
     setNewOrderForm((prev) => ({
@@ -708,6 +842,7 @@ export function OrdersManagementView() {
     }
     setOwnerNotesInput(order.owner_notes || "");
     setPriceWithVat(Boolean(order.with_vat));
+    setPriceWithWht(Boolean(order.with_vat && order.with_wht));
   };
 
   // Submit Price Adjustment
@@ -725,14 +860,29 @@ export function OrdersManagementView() {
         numericMap[it.hcb_type_id] = val;
       }
       const firstPrice = numericMap[pricingOrder.items[0].hcb_type_id] || Number(unitPriceInput) || 34;
-      const ok = setOrderPrice(pricingOrder.id, firstPrice, 0, ownerNotesInput, priceWithVat, false, numericMap);
+      const ok = setOrderPrice(
+        pricingOrder.id,
+        firstPrice,
+        0,
+        ownerNotesInput,
+        priceWithVat,
+        Boolean(priceWithVat && priceWithWht),
+        numericMap
+      );
       if (ok) {
         setPricingOrder(null);
       }
       return;
     }
 
-    const ok = setOrderPrice(pricingOrder.id, Number(unitPriceInput), 0, ownerNotesInput, priceWithVat, false);
+    const ok = setOrderPrice(
+      pricingOrder.id,
+      Number(unitPriceInput),
+      0,
+      ownerNotesInput,
+      priceWithVat,
+      Boolean(priceWithVat && priceWithWht)
+    );
     if (ok) {
       setPricingOrder(null);
     }
@@ -807,7 +957,14 @@ export function OrdersManagementView() {
     }
 
     const totalQty = cleanItems.reduce((sum, it) => sum + it.quantity, 0);
-    const totalOrderVal = cleanItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+    const totalOrderGross = cleanItems.reduce((sum, it) => sum + it.quantity * it.unit_price, 0);
+    const orderTaxBreakdown = calculateSaleTaxBreakdown(
+      totalOrderGross,
+      Boolean(newOrderForm.with_vat),
+      Boolean(newOrderForm.with_vat && newOrderForm.with_wht)
+    );
+    const effectiveOrderWithWht = orderTaxBreakdown.whtAmount > 0;
+    const totalOrderVal = orderTaxBreakdown.netTotal;
     const finalPaidAmount =
       newOrderPaymentType === "full"
         ? totalOrderVal
@@ -815,7 +972,7 @@ export function OrdersManagementView() {
         ? Number(newOrderForm.paid_amount) || 0
         : 0;
     const resolvedAccountType = newOrderForm.customer_account_type;
-    const resolvedPayMethod = (newOrderForm.payment_method || "Cash") as "Cash" | "Transfer";
+    const resolvedPayMethod = (newOrderForm.payment_method || "Cash") as PaymentMethod;
 
     if (editingOrderId) {
       const existing = orders.find((o) => o.id === editingOrderId);
@@ -850,6 +1007,11 @@ export function OrdersManagementView() {
         paid_amount: finalPaidAmount,
         payment_method: resolvedPayMethod,
         with_vat: Boolean(newOrderForm.with_vat),
+        has_tax_attachment: newOrderForm.with_vat ? Boolean(newOrderForm.has_tax_attachment) : undefined,
+        fs_no: newOrderForm.fs_no.trim() || undefined,
+        with_wht: effectiveOrderWithWht,
+        wht_amount: orderTaxBreakdown.whtAmount,
+        gross_total: orderTaxBreakdown.grossTotal,
         status: newOrderForm.status,
       });
       if (ok) {
@@ -875,6 +1037,9 @@ export function OrdersManagementView() {
       paid_amount: finalPaidAmount,
       payment_method: resolvedPayMethod,
       with_vat: Boolean(newOrderForm.with_vat),
+      has_tax_attachment: newOrderForm.with_vat ? Boolean(newOrderForm.has_tax_attachment) : undefined,
+      fs_no: newOrderForm.fs_no.trim() || undefined,
+      with_wht: effectiveOrderWithWht,
     });
     closeCreateOrderModal();
   };
@@ -909,7 +1074,7 @@ export function OrdersManagementView() {
         const name = String(o.customer_name || "").toLowerCase();
         const phone = String(o.customer_phone || "").toLowerCase();
         const loc = String(o.delivery_location || "").toLowerCase();
-        const inv = String(o.sale_invoice_no || "").toLowerCase();
+        const inv = toGdnDocumentNumber(o.sale_invoice_no).toLowerCase();
         return (
           num.includes(q) ||
           name.includes(q) ||
@@ -1328,6 +1493,11 @@ export function OrdersManagementView() {
                           VAT Incl. (15%)
                         </span>
                       )}
+                      {o.with_vat && o.with_wht && (Number(o.wht_amount) || 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/30">
+                          -3% WHT
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground mt-1">
@@ -1487,6 +1657,11 @@ export function OrdersManagementView() {
                         <p className="text-base font-black text-foreground tabular-nums mt-0.5">
                           {formatCurrency(o.total_price)}
                         </p>
+                        {o.with_vat && o.with_wht && (Number(o.wht_amount) || 0) > 0 && (
+                          <p className="text-[10px] text-amber-700 dark:text-amber-400 font-semibold tabular-nums">
+                            Gross {formatCurrency(o.gross_total || (Number(o.total_price) + Number(o.wht_amount || 0)))} − {formatCurrency(o.wht_amount)} WHT
+                          </p>
+                        )}
                         <p className="text-[10px] text-muted-foreground">
                           {o.items && o.items.length > 1
                             ? `Multi-type contract (${remainingQty.toLocaleString()} blks remaining)`
@@ -1522,7 +1697,7 @@ export function OrdersManagementView() {
                     {o.sale_invoice_no && (
                       <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
                         <span className="px-2.5 py-1 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-mono font-bold text-xs border border-emerald-500/20">
-                          Generated Sale: {o.sale_invoice_no}
+                          Generated Note: {toGdnDocumentNumber(o.sale_invoice_no)}
                         </span>
                         <Link
                           to="/sales"
@@ -1651,38 +1826,81 @@ export function OrdersManagementView() {
                     </div>
                   )}
 
-                  {/* Includes VAT Checkbox */}
-                  <label className="flex items-center gap-2.5 p-2.5 rounded-lg border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={priceWithVat}
-                      onChange={(e) => setPriceWithVat(e.target.checked)}
-                      className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
-                    />
-                    <span className="font-bold text-foreground">Includes VAT (15%)</span>
-                    <span className="text-[11px] text-muted-foreground ml-auto">
-                      Price includes 15% VAT
-                    </span>
-                  </label>
+                  {/* Includes VAT & Optional 3% WHT */}
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2.5 p-2.5 rounded-lg border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={priceWithVat}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setPriceWithVat(checked);
+                          if (!checked) setPriceWithWht(false);
+                        }}
+                        className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                      />
+                      <span className="font-bold text-foreground">Includes VAT (15%)</span>
+                      <span className="text-[11px] text-muted-foreground ml-auto">
+                        Price includes 15% VAT
+                      </span>
+                    </label>
+
+                    {priceWithVat && (() => {
+                      const isPriceWhtEligible = isBeforeVatWhtEligible(updatedTotalContract, priceWithVat);
+                      return (
+                        <label
+                          className={`flex items-center gap-2.5 p-2.5 rounded-lg border select-none ${
+                            isPriceWhtEligible
+                              ? "border-amber-500/30 bg-amber-500/5 dark:bg-amber-950/20 cursor-pointer"
+                              : "border-border bg-slate-100/70 dark:bg-slate-800/30 opacity-75 cursor-not-allowed"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!isPriceWhtEligible}
+                            checked={isPriceWhtEligible && priceWithWht}
+                            onChange={(e) => setPriceWithWht(e.target.checked)}
+                            className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer disabled:cursor-not-allowed"
+                          />
+                          <span className="font-bold text-foreground">Deduct 3% WHT (Before VAT ≥ Br 20,000)</span>
+                          <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 ml-auto">
+                            {!isPriceWhtEligible
+                              ? `Requires Before VAT ≥ ${formatCurrency(WHT_BEFORE_VAT_THRESHOLD)}`
+                              : `-${formatCurrency(calculateSaleTaxBreakdown(updatedTotalContract, true, true).whtAmount)}`}
+                          </span>
+                        </label>
+                      );
+                    })()}
+                  </div>
 
                   {/* Total Calculation Preview */}
-                  <div className="p-3.5 rounded-xl bg-primary/5 border border-primary/20 flex items-center justify-between">
-                    <div>
-                      <p className="text-[10px] uppercase font-bold text-muted-foreground">Updated Contract Total</p>
-                      <p className="text-lg font-black text-primary tabular-nums">
-                        {formatCurrency(updatedTotalContract)}
-                      </p>
-                      {priceWithVat && updatedTotalContract > 0 && (
-                        <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold">
-                          Includes 15% VAT ({formatCurrency((updatedTotalContract * 15) / 115)})
-                        </p>
-                      )}
-                    </div>
-                    <div className="text-right text-[11px] text-muted-foreground">
-                      <p>Locked Trips: {formatCurrency(lockedDispatchedVal)}</p>
-                      <p>+ Remaining ({remainingQty.toLocaleString()} blks): {formatCurrency(remainingNewVal)}</p>
-                    </div>
-                  </div>
+                  {(() => {
+                    const priceBreakdown = calculateSaleTaxBreakdown(updatedTotalContract, priceWithVat, priceWithWht);
+                    return (
+                      <div className="p-3.5 rounded-xl bg-primary/5 border border-primary/20 flex items-center justify-between">
+                        <div>
+                          <p className="text-[10px] uppercase font-bold text-muted-foreground">
+                            {priceBreakdown.whtAmount > 0 ? "Updated Net Contract Total" : "Updated Contract Total"}
+                          </p>
+                          <p className="text-lg font-black text-primary tabular-nums">
+                            {formatCurrency(priceBreakdown.netTotal)}
+                          </p>
+                          {priceWithVat && updatedTotalContract > 0 && (
+                            <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                              Includes 15% VAT ({formatCurrency(priceBreakdown.vatAmount)})
+                              {priceBreakdown.whtAmount > 0
+                                ? ` · −3% WHT (${formatCurrency(priceBreakdown.whtAmount)})`
+                                : ""}
+                            </p>
+                          )}
+                        </div>
+                        <div className="text-right text-[11px] text-muted-foreground">
+                          <p>Locked Trips: {formatCurrency(lockedDispatchedVal)}</p>
+                          <p>+ Remaining ({remainingQty.toLocaleString()} blks): {formatCurrency(remainingNewVal)}</p>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div className="flex items-center justify-end gap-2 pt-2 border-t border-border/40">
                     <Button type="button" variant="outline" onClick={() => setPricingOrder(null)}>
@@ -1964,30 +2182,111 @@ export function OrdersManagementView() {
                 </div>
               </div>
 
-              {/* Includes VAT Checkbox */}
-              <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={newOrderForm.with_vat}
-                  onChange={(e) => setNewOrderForm({ ...newOrderForm, with_vat: e.target.checked })}
-                  className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className="font-bold text-foreground">Includes VAT (15%)</span>
-                <span className="text-[11px] text-muted-foreground ml-auto">
-                  Order price includes 15% VAT
-                </span>
-              </label>
+              {/* Includes VAT, Tax Attachment & Optional 3% WHT */}
+              <div className="space-y-2">
+                <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-border bg-slate-50 dark:bg-slate-800/40 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={newOrderForm.with_vat}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setNewOrderForm({
+                        ...newOrderForm,
+                        with_vat: checked,
+                        fs_no: checked ? (newOrderForm.fs_no?.trim() || suggestedFsNo) : newOrderForm.fs_no,
+                        has_tax_attachment: checked ? true : false,
+                        with_wht: checked ? newOrderForm.with_wht : false,
+                      });
+                    }}
+                    className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                  />
+                  <span className="font-bold text-foreground">Includes VAT (15%)</span>
+                  <span className="text-[11px] text-muted-foreground ml-auto">
+                    Order price includes 15% VAT
+                  </span>
+                </label>
+
+                {newOrderForm.with_vat && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="fiseha-label mb-0">FS No (Tax Ledger Attachment)</label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewOrderForm({
+                            ...newOrderForm,
+                            fs_no: suggestedFsNo,
+                            has_tax_attachment: true,
+                          })
+                        }
+                        className="text-[10px] font-bold text-slate-700 underline hover:text-slate-950 cursor-pointer"
+                      >
+                        Use Next ({suggestedFsNo})
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="e.g. FS-000001"
+                      value={newOrderForm.fs_no || ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewOrderForm({
+                          ...newOrderForm,
+                          fs_no: val,
+                          has_tax_attachment: Boolean(val.trim()),
+                        });
+                      }}
+                      className="fiseha-input font-mono font-bold"
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      {newOrderForm.fs_no?.trim() ? `Posts to Tax Ledger with FS No ${newOrderForm.fs_no.trim()}` : "Leave empty for orders & sales only"}
+                    </p>
+                  </div>
+                )}
+
+                {newOrderForm.with_vat && (() => {
+                  const isOrderWhtEligible = isBeforeVatWhtEligible(createOrderGrossVal, newOrderForm.with_vat);
+                  return (
+                    <label
+                      className={`flex items-center gap-2.5 p-2.5 rounded-xl border select-none ${
+                        isOrderWhtEligible
+                          ? "border-amber-500/30 bg-amber-500/5 dark:bg-amber-950/20 cursor-pointer"
+                          : "border-border bg-slate-100/70 dark:bg-slate-800/30 opacity-75 cursor-not-allowed"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!isOrderWhtEligible}
+                        checked={isOrderWhtEligible && newOrderForm.with_wht}
+                        onChange={(e) => setNewOrderForm({ ...newOrderForm, with_wht: e.target.checked })}
+                        className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span className="font-bold text-foreground">Deduct 3% WHT (Before VAT ≥ Br 20,000)</span>
+                      <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 ml-auto">
+                        {!isOrderWhtEligible
+                          ? `Requires Before VAT ≥ ${formatCurrency(WHT_BEFORE_VAT_THRESHOLD)}`
+                          : `-${formatCurrency(calculateSaleTaxBreakdown(createOrderGrossVal, true, true).whtAmount)}`}
+                      </span>
+                    </label>
+                  );
+                })()}
+              </div>
 
               {/* Total Calculation Preview */}
               <div className="p-3 rounded-xl bg-primary/5 border border-primary/20 flex items-center justify-between">
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Total Order Value</p>
+                  <p className="text-[10px] uppercase font-bold text-muted-foreground">
+                    {createOrderTaxBreakdown.whtAmount > 0 ? "Net Payable Order Value" : "Total Order Value"}
+                  </p>
                   <p className="text-[10px] text-muted-foreground">
                     {newOrderForm.items.length} type{newOrderForm.items.length > 1 ? "s" : ""} • {createOrderTotalQty.toLocaleString()} blocks
                   </p>
-                  {newOrderForm.with_vat && createOrderTotalVal > 0 && (
+                  {newOrderForm.with_vat && createOrderGrossVal > 0 && (
                     <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
-                      Includes 15% VAT ({formatCurrency((createOrderTotalVal * 15) / 115)})
+                      Before VAT: {formatCurrency(createOrderTaxBreakdown.beforeVat)} · VAT 15%: {formatCurrency(createOrderTaxBreakdown.vatAmount)}
+                      {createOrderTaxBreakdown.whtAmount > 0
+                        ? ` · Gross ${formatCurrency(createOrderTaxBreakdown.grossTotal)} − 3% WHT (${formatCurrency(createOrderTaxBreakdown.whtAmount)})`
+                        : ""}
                     </p>
                   )}
                 </div>
@@ -2070,21 +2369,17 @@ export function OrdersManagementView() {
                     </div>
                     <div>
                       <label className="fiseha-label">Payment Method *</label>
-                      <select
+                      <PaymentMethodSelect
                         required
                         value={newOrderForm.payment_method}
-                        onChange={(e) =>
+                        onChange={(method) =>
                           setNewOrderForm({
                             ...newOrderForm,
-                            payment_method: e.target.value as "Cash" | "Transfer" | "",
+                            payment_method: method,
                           })
                         }
-                        className="fiseha-input"
-                      >
-                        <option value="">-- Select Payment Method --</option>
-                        <option value="Cash">Cash</option>
-                        <option value="Transfer">Bank Transfer</option>
-                      </select>
+                        className="fiseha-input font-bold"
+                      />
                     </div>
                   </div>
                 )}
@@ -2288,9 +2583,13 @@ export function OrdersManagementView() {
                       <label className="fiseha-label">FS No # (Commercial Inv)</label>
                       <input
                         type="text"
-                        placeholder="Optional e.g. FS-00124"
+                        placeholder="Optional e.g. FS-000001"
                         value={dispatchFsNo}
-                        onChange={(e) => setDispatchFsNo(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDispatchFsNo(val);
+                          setDispatchHasTaxAttachment(Boolean(val.trim()));
+                        }}
                         className="fiseha-input font-mono font-bold"
                       />
                     </div>
@@ -2563,29 +2862,102 @@ export function OrdersManagementView() {
                     </div>
                   </div>
 
-                  {/* Trip Summary Card */}
-                  <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/60 border border-border/60 flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] uppercase font-bold text-muted-foreground">This Trip Value</span>
-                      <p className="text-base font-black text-foreground tabular-nums">
-                        {formatCurrency(totalTripValue)}
-                      </p>
-                      <span className="text-[10px] text-muted-foreground">
-                        {dispatchLines.length} type{dispatchLines.length > 1 ? "s" : ""} · {totalTripQty.toLocaleString()} blocks
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[10px] uppercase font-bold text-muted-foreground">Trip Summary</span>
-                      <p className="text-xs font-black text-primary tabular-nums">
-                        {dispatchLines
-                          .map((l) => {
-                            const code = hcbTypes.find((h) => h.id === l.hcb_type_id)?.code || l.hcb_type_id;
-                            return `${code}: ${(Number(l.quantity) || 0).toLocaleString()}`;
-                          })
-                          .join(" · ")}
-                      </p>
-                    </div>
-                  </div>
+                  {/* Trip WHT Option (when order includes VAT) & Trip Summary Card */}
+                  {(() => {
+                    const tripWithVat = Boolean(editingDispatch?.with_vat ?? dispatchOrder.with_vat);
+                    const isTripWhtEligible = isBeforeVatWhtEligible(totalTripValue, tripWithVat);
+                    const tripTaxBreakdown = calculateSaleTaxBreakdown(
+                      totalTripValue,
+                      tripWithVat,
+                      Boolean(tripWithVat && dispatchWithWht)
+                    );
+                    return (
+                      <div className="space-y-3">
+                        {tripWithVat && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="fiseha-label mb-0">FS No (Tax Ledger Attachment)</label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDispatchFsNo(suggestedFsNo);
+                                  setDispatchHasTaxAttachment(true);
+                                }}
+                                className="text-[10px] font-bold text-slate-700 underline hover:text-slate-950 cursor-pointer"
+                              >
+                                Use Next ({suggestedFsNo})
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="e.g. FS-000001"
+                              value={dispatchFsNo}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDispatchFsNo(val);
+                                setDispatchHasTaxAttachment(Boolean(val.trim()));
+                              }}
+                              className="fiseha-input font-mono font-bold"
+                            />
+                            <p className="text-[11px] text-muted-foreground">
+                              {dispatchFsNo.trim() ? `Posts to Tax Ledger with FS No ${dispatchFsNo.trim()}` : "Leave empty for dispatches & sales only"}
+                            </p>
+                          </div>
+                        )}
+                        {tripWithVat && (
+                          <label
+                            className={`flex items-center gap-2.5 p-2.5 rounded-xl border select-none ${
+                              isTripWhtEligible
+                                ? "border-amber-500/30 bg-amber-500/5 dark:bg-amber-950/20 cursor-pointer"
+                                : "border-border bg-slate-100/70 dark:bg-slate-800/30 opacity-75 cursor-not-allowed"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!isTripWhtEligible}
+                              checked={isTripWhtEligible && dispatchWithWht}
+                              onChange={(e) => setDispatchWithWht(e.target.checked)}
+                              className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer disabled:cursor-not-allowed"
+                            />
+                            <span className="font-bold text-foreground">Deduct 3% WHT (Before VAT ≥ Br 20,000)</span>
+                            <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 ml-auto">
+                              {!isTripWhtEligible
+                                ? `Requires Before VAT ≥ ${formatCurrency(WHT_BEFORE_VAT_THRESHOLD)}`
+                                : `-${formatCurrency(calculateSaleTaxBreakdown(totalTripValue, true, true).whtAmount)}`}
+                            </span>
+                          </label>
+                        )}
+
+                        <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/60 border border-border/60 flex items-center justify-between">
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-muted-foreground">
+                              {tripTaxBreakdown.whtAmount > 0 ? "Net Trip Value" : "This Trip Value"}
+                            </span>
+                            <p className="text-base font-black text-foreground tabular-nums">
+                              {formatCurrency(tripTaxBreakdown.netTotal)}
+                            </p>
+                            <span className="text-[10px] text-muted-foreground">
+                              {dispatchLines.length} type{dispatchLines.length > 1 ? "s" : ""} · {totalTripQty.toLocaleString()} blocks
+                              {tripTaxBreakdown.whtAmount > 0
+                                ? ` · Gross ${formatCurrency(tripTaxBreakdown.grossTotal)} − ${formatCurrency(tripTaxBreakdown.whtAmount)} WHT`
+                                : ""}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] uppercase font-bold text-muted-foreground">Trip Summary</span>
+                            <p className="text-xs font-black text-primary tabular-nums">
+                              {dispatchLines
+                                .map((l) => {
+                                  const code = hcbTypes.find((h) => h.id === l.hcb_type_id)?.code || l.hcb_type_id;
+                                  return `${code}: ${(Number(l.quantity) || 0).toLocaleString()}`;
+                                })
+                                .join(" · ")}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border/40">
                     <Button
@@ -2709,7 +3081,11 @@ export function OrdersManagementView() {
                           const dispLines = normalizeDispatchLineItems(d, viewTripsOrder);
                           const machine = machines.find((m: { id: string }) => m.id === d.machine_id);
                           const dispHcb = hcbTypes.find((h) => h.id === (dispLines[0]?.hcb_type_id || d.hcb_type_id || viewTripsOrder.hcb_type_id));
-                          const tripTotalAmount = dispLines.reduce((sum, li) => sum + li.quantity * li.unit_price, 0);
+                          const tripGrossAmount = dispLines.reduce((sum, li) => sum + li.quantity * li.unit_price, 0);
+                          const tripWithVat = Boolean(d.with_vat ?? viewTripsOrder.with_vat);
+                          const tripWithWhtReq = Boolean(tripWithVat && (d.with_wht ?? viewTripsOrder.with_wht));
+                          const tripTaxBreakdown = calculateSaleTaxBreakdown(tripGrossAmount, tripWithVat, tripWithWhtReq);
+                          const tripTotalAmount = tripTaxBreakdown.netTotal;
                           return (
                             <div
                               key={d.id || index}
@@ -2731,7 +3107,7 @@ export function OrdersManagementView() {
                                   <span className="font-bold text-foreground">{formatDateWithDay(d.date)}</span>
                                   {d.sale_invoice_no && (
                                     <span className="text-[10px] font-mono text-muted-foreground">
-                                      • {d.sale_invoice_no}
+                                      • {toGdnDocumentNumber(d.sale_invoice_no)}
                                     </span>
                                   )}
                                   {d.fs_no?.trim() && (
@@ -2796,7 +3172,9 @@ export function OrdersManagementView() {
                                         dispLines.map((li) => li.hcb_type_id)
                                       );
                                       setActiveInvoice({
-                                        invoiceNo: d.sale_invoice_no || `DSP-${d.trip_number || index + 1}`,
+                                        invoiceNo:
+                                          toGdnDocumentNumber(d.sale_invoice_no) ||
+                                          `${getCustomerInvoicePrefix(viewTripsOrder.customer_name, customers)}-${String(d.trip_number || index + 1).padStart(3, "0")}`,
                                         fsNo: d.fs_no,
                                         orderNumber: viewTripsOrder.order_number,
                                         tripNumber: d.trip_number || index + 1,
@@ -2817,6 +3195,10 @@ export function OrdersManagementView() {
                                         quantity: d.quantity,
                                         unitPrice: dispLines[0]?.unit_price || d.unit_price || viewTripsOrder.unit_price || 34,
                                         totalPrice: tripTotalAmount,
+                                        grossTotal: tripTaxBreakdown.grossTotal,
+                                        withVat: tripWithVat,
+                                        withWht: tripTaxBreakdown.whtAmount > 0,
+                                        whtAmount: tripTaxBreakdown.whtAmount,
                                         items: dispLines.map((li) => {
                                           const t = hcbTypes.find((h) => h.id === li.hcb_type_id);
                                           const m = machines.find((x: { id: string; code: string }) => x.id === (li.machine_id || d.machine_id));
@@ -2841,7 +3223,7 @@ export function OrdersManagementView() {
                                     }}
                                     className="px-2 py-0.5 rounded bg-slate-900 hover:bg-black text-white text-[11px] font-bold cursor-pointer"
                                   >
-                                    Delivery Invoice
+                                    Goods Delivery Note
                                   </button>
                                 </div>
                               </div>

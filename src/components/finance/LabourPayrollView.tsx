@@ -12,9 +12,12 @@ import {
 } from "../../lib/format";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { notifySuccess, notifyError } from "../../lib/notify";
-import type { LabourPayment, LabourPaymentBreakdownItem } from "../../types";
+import type { LabourPayment, LabourPaymentBreakdownItem, PaymentMethod } from "../../types";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
+import { Pagination } from "../common/Pagination";
 import { useShortcutNew } from "../../lib/shortcuts";
 import { sortByDateOrder, type DateSortOrder } from "../../lib/dateSort";
+import { getNextLabourVoucherCode } from "../../lib/receiptOrder";
 
 export interface LoaderBreakdown {
   name: string;
@@ -23,7 +26,15 @@ export interface LoaderBreakdown {
 
 export interface LabourRowItem {
   id: string;
-  category: "panel_production" | "panel_guy" | "machine_operator" | "mixer_operator" | "loading" | "cement_unloading" | "other";
+  category:
+    | "panel_production"
+    | "panel_guy"
+    | "machine_operator"
+    | "mixer_operator"
+    | "loading"
+    | "cement_unloading"
+    | "office_admin"
+    | "other";
   machine_id?: string;
   type: string;
   quantity: number;
@@ -79,11 +90,22 @@ export function LabourPayrollView() {
   const [weekEnd, setWeekEnd] = useState(currentWeek.end);
 
   const [notes, setNotes] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Transfer" | "">("");
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | "">("");
+  const nextAutoVoucherNo = useMemo(
+    () => getNextLabourVoucherCode(labourPayments),
+    [labourPayments]
+  );
+  const [voucherNoInput, setVoucherNoInput] = useState(nextAutoVoucherNo);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleteRateId, setDeleteRateId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"payroll" | "rates">("payroll");
   const [payrollDateSortOrder, setPayrollDateSortOrder] = useState<DateSortOrder>("desc");
+  const [pastPage, setPastPage] = useState(1);
+  const pastPageSize = 50;
+
+  useEffect(() => {
+    setVoucherNoInput(nextAutoVoucherNo);
+  }, [nextAutoVoucherNo]);
 
   const sortedLabourPayments = useMemo(
     () =>
@@ -94,6 +116,13 @@ export function LabourPayrollView() {
         (p) => p.created_at
       ),
     [labourPayments, payrollDateSortOrder]
+  );
+
+  const pastTotalPages = Math.max(1, Math.ceil(sortedLabourPayments.length / pastPageSize));
+  const safePastPage = Math.min(pastPage, pastTotalPages);
+  const paginatedLabourPayments = sortedLabourPayments.slice(
+    (safePastPage - 1) * pastPageSize,
+    safePastPage * pastPageSize
   );
 
   // Popup state to view saved weekly payment details with the eye icon
@@ -424,6 +453,17 @@ export function LabourPayrollView() {
       autoPulled: true,
     });
 
+    // Row: Office Administration Salary (amount-only optional input)
+    generatedRows.push({
+      id: "office-admin-salary",
+      category: "office_admin",
+      type: "Office Administration Salary",
+      quantity: 1,
+      unit: "Amount",
+      rate: 0,
+      autoPulled: false,
+    });
+
     // Row: Other / General Labour
     generatedRows.push({
       id: "other-labour",
@@ -536,7 +576,7 @@ export function LabourPayrollView() {
       }));
 
     // Record ONE single row into labourPayments with start & end day and full items
-    const voucherNo = `LP-${Date.now().toString().slice(-6)}`;
+    const voucherNo = (voucherNoInput || "").trim() || nextAutoVoucherNo;
     const success = addLabourPayment({
       date: todayISO(),
       worker_name: "Weekly Factory Labour Payroll",
@@ -556,6 +596,9 @@ export function LabourPayrollView() {
     if (success) {
       setNotes("");
       setPaymentMethod("");
+      setRows((prev) =>
+        prev.map((r) => (r.category === "office_admin" ? { ...r, rate: 0 } : r))
+      );
     }
   };
 
@@ -822,7 +865,9 @@ export function LabourPayrollView() {
 
                         {/* Quantity / Days */}
                         <td className="py-2.5 sm:py-3 px-3 sm:px-4">
-                          {isEditable || r.category === "other" || r.isCustom ? (
+                          {r.category === "office_admin" ? (
+                            <span className="text-[11px] font-semibold text-muted-foreground">—</span>
+                          ) : isEditable || r.category === "other" || r.isCustom ? (
                             <div className="flex items-center gap-1">
                               <input
                                 type="number"
@@ -849,7 +894,7 @@ export function LabourPayrollView() {
 
                         {/* Rate / Amount */}
                         <td className="py-2.5 sm:py-3 px-3 sm:px-4">
-                          {isEditable || r.category === "other" || r.isCustom ? (
+                          {r.category === "office_admin" || isEditable || r.category === "other" || r.isCustom ? (
                             <div className="flex items-center gap-1 font-medium">
                               <span className="text-muted-foreground text-[10px] sm:text-xs">ETB</span>
                               <input
@@ -857,7 +902,7 @@ export function LabourPayrollView() {
                                 step="any"
                                 min="0"
                                 value={r.rate === 0 ? "" : r.rate}
-                                placeholder="0.00"
+                                placeholder={r.category === "office_admin" ? "Enter amount..." : "0.00"}
                                 onChange={(e) => handleRateChange(r.id, e.target.value === "" ? 0 : Number(e.target.value))}
                                 className="fiseha-input h-10 sm:h-8 w-28 min-w-[116px] sm:w-28 py-1.5 sm:py-1 px-2 text-base sm:text-xs font-bold tabular-nums"
                               />
@@ -908,20 +953,32 @@ export function LabourPayrollView() {
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h2 className="text-xs sm:text-sm font-bold text-foreground">Save Payment</h2>
-              <div className="flex items-center gap-2">
-                <label className="text-[11px] sm:text-xs text-muted-foreground font-semibold">
-                  Payment Method:
-                </label>
-                <select
-                  required
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as "Cash" | "Transfer" | "")}
-                  className="fiseha-input text-xs py-1 px-2 font-bold"
-                >
-                  <option value="">-- Select Payment Method --</option>
-                  <option value="Cash">Cash (Factory Safe)</option>
-                  <option value="Transfer">Bank Transfer</option>
-                </select>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[11px] sm:text-xs text-muted-foreground font-semibold whitespace-nowrap">
+                    Payment #:
+                  </label>
+                  <input
+                    type="text"
+                    value={voucherNoInput}
+                    onChange={(e) => setVoucherNoInput(e.target.value)}
+                    placeholder={nextAutoVoucherNo}
+                    className="fiseha-input h-8 w-28 px-2 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[11px] sm:text-xs text-muted-foreground font-semibold whitespace-nowrap">
+                    Payment Method:
+                  </label>
+                  <PaymentMethodSelect
+                    required
+                    value={paymentMethod}
+                    paymentAmount={totalLabour}
+                    onChange={(method) => setPaymentMethod(method)}
+                    cashLabel="Cash (Factory Safe)"
+                    className="fiseha-input text-xs py-1 px-2 font-bold"
+                  />
+                </div>
               </div>
             </div>
 
@@ -958,7 +1015,10 @@ export function LabourPayrollView() {
                 </span>
                 <select
                   value={payrollDateSortOrder}
-                  onChange={(e) => setPayrollDateSortOrder(e.target.value as DateSortOrder)}
+                  onChange={(e) => {
+                    setPayrollDateSortOrder(e.target.value as DateSortOrder);
+                    setPastPage(1);
+                  }}
                   className="fiseha-input h-8 text-xs w-36"
                 >
                   <option value="desc">Newest First</option>
@@ -972,88 +1032,103 @@ export function LabourPayrollView() {
                 No past labour payments recorded yet.
               </p>
             ) : (
-              <div className="overflow-x-auto rounded-lg border border-border/60">
-                <table className="w-full text-[10px] sm:text-xs text-left">
-                  <thead className="bg-slate-50/70 dark:bg-slate-800/60 text-muted-foreground border-b border-border/60 font-semibold">
-                    <tr>
-                      <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Week Period (Start – End)</th>
-                      <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Amount</th>
-                      <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Method</th>
-                      <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Recorded Date</th>
-                      <th className="py-2.5 px-3 sm:px-4">Notes</th>
-                      <th className="py-2.5 px-3 sm:px-4 text-center whitespace-nowrap">Details</th>
-                      <th className="py-2.5 px-3 sm:px-4 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/40 text-foreground">
-                    {sortedLabourPayments.map((p) => {
-                      const startDay = getShortDayName(p.week_start) || "Sun";
-                      const endDay = getShortDayName(p.week_end) || "Sat";
-                      const displayPeriod = p.week_start && p.week_end
-                        ? `${p.week_start} (${startDay}) → ${p.week_end} (${endDay})`
-                        : p.labour_rate_type || p.date;
+              <>
+                <div className="overflow-x-auto rounded-lg border border-border/60">
+                  <table className="w-full text-[10px] sm:text-xs text-left">
+                    <thead className="bg-slate-50/70 dark:bg-slate-800/60 text-muted-foreground border-b border-border/60 font-semibold">
+                      <tr>
+                        <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">#</th>
+                        <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Week Period (Start – End)</th>
+                        <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Amount</th>
+                        <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Method</th>
+                        <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Recorded Date</th>
+                        <th className="py-2.5 px-3 sm:px-4">Notes</th>
+                        <th className="py-2.5 px-3 sm:px-4 text-center whitespace-nowrap">Details</th>
+                        <th className="py-2.5 px-3 sm:px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/40 text-foreground">
+                      {paginatedLabourPayments.map((p) => {
+                        const startDay = getShortDayName(p.week_start) || "Sun";
+                        const endDay = getShortDayName(p.week_end) || "Sat";
+                        const displayPeriod = p.week_start && p.week_end
+                          ? `${p.week_start} (${startDay}) → ${p.week_end} (${endDay})`
+                          : p.labour_rate_type || p.date;
 
-                      return (
-                        <tr
-                          key={p.id}
-                          className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition"
-                        >
-                          {/* Week Start & End Day */}
-                          <td className="py-2.5 px-3 sm:px-4 font-bold whitespace-nowrap text-foreground">
-                            {displayPeriod}
-                          </td>
+                        return (
+                          <tr
+                            key={p.id}
+                            className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition"
+                          >
+                            {/* Payment # */}
+                            <td className="py-2.5 px-3 sm:px-4 font-mono font-bold whitespace-nowrap text-slate-800">
+                              {p.voucher_no || "—"}
+                            </td>
 
-                          {/* Total Amount */}
-                          <td className="py-2.5 px-3 sm:px-4 font-black tabular-nums text-foreground">
-                            {formatCurrency(p.total_amount)}
-                          </td>
+                            {/* Week Start & End Day */}
+                            <td className="py-2.5 px-3 sm:px-4 font-bold whitespace-nowrap text-foreground">
+                              {displayPeriod}
+                            </td>
 
-                          {/* Method */}
-                          <td className="py-2.5 px-3 sm:px-4 text-muted-foreground whitespace-nowrap">
-                            <span className="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 font-semibold text-[10px]">
-                              {p.payment_method || "Cash"}
-                            </span>
-                          </td>
+                            {/* Total Amount */}
+                            <td className="py-2.5 px-3 sm:px-4 font-black tabular-nums text-foreground">
+                              {formatCurrency(p.total_amount)}
+                            </td>
 
-                          {/* Date recorded */}
-                          <td className="py-2.5 px-3 sm:px-4 text-muted-foreground whitespace-nowrap">
-                            {p.date}
-                          </td>
+                            {/* Method */}
+                            <td className="py-2.5 px-3 sm:px-4 text-muted-foreground whitespace-nowrap">
+                              <span className="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 font-semibold text-[10px]">
+                                {p.payment_method || "Cash"}
+                              </span>
+                            </td>
 
-                          {/* Notes */}
-                          <td className="py-2.5 px-3 sm:px-4 text-muted-foreground max-w-xs truncate">
-                            {p.notes || "—"}
-                          </td>
+                            {/* Date recorded */}
+                            <td className="py-2.5 px-3 sm:px-4 text-muted-foreground whitespace-nowrap">
+                              {p.date}
+                            </td>
 
-                          {/* View button to look in popup */}
-                          <td className="py-2.5 px-3 sm:px-4 text-center">
-                            <button
-                              type="button"
-                              onClick={() => setViewPayment(p)}
-                              className="inline-flex items-center justify-center px-2.5 py-1 rounded border border-primary/30 bg-primary/10 hover:bg-primary/20 text-primary text-xs font-bold cursor-pointer"
-                              title="View Weekly Payroll Breakdown"
-                            >
-                              View
-                            </button>
-                          </td>
+                            {/* Notes */}
+                            <td className="py-2.5 px-3 sm:px-4 text-muted-foreground max-w-xs truncate">
+                              {p.notes || "—"}
+                            </td>
 
-                          {/* Delete action */}
-                          <td className="py-2.5 px-3 sm:px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => setDeleteId(p.id)}
-                              className="px-2 py-1 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
-                              title="Delete voucher"
-                            >
-                              Delete
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            {/* View button to look in popup */}
+                            <td className="py-2.5 px-3 sm:px-4 text-center">
+                              <button
+                                type="button"
+                                onClick={() => setViewPayment(p)}
+                                className="inline-flex items-center justify-center px-2.5 py-1 rounded border border-primary/30 bg-primary/10 hover:bg-primary/20 text-primary text-xs font-bold cursor-pointer"
+                                title="View Weekly Payroll Breakdown"
+                              >
+                                View
+                              </button>
+                            </td>
+
+                            {/* Delete action */}
+                            <td className="py-2.5 px-3 sm:px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setDeleteId(p.id)}
+                                className="px-2 py-1 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
+                                title="Delete voucher"
+                              >
+                                Delete
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <Pagination
+                  currentPage={safePastPage}
+                  totalPages={pastTotalPages}
+                  totalItems={sortedLabourPayments.length}
+                  pageSize={pastPageSize}
+                  onPageChange={setPastPage}
+                />
+              </>
             )}
           </div>
         </>

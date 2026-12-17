@@ -2,6 +2,7 @@ import type {
   Customer,
   CustomerOrder,
   MaterialPurchase,
+  PaymentMethod,
   ProformaInvoice,
   SaleRecord,
 } from "../types";
@@ -30,7 +31,7 @@ export interface SavedMaterialVendorSuggestion {
   unit: MaterialPurchase["unit"];
   unit_price: number;
   machine_id?: string;
-  payment_method: "Cash" | "Transfer";
+  payment_method: PaymentMethod;
   unloaded_by_labour?: boolean;
   reference_no?: string;
   notes?: string;

@@ -1,17 +1,21 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useData } from "../../context/DataContext";
-import type { MaterialPurchase } from "../../types";
+import type { MaterialPurchase, PaymentMethod } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { EmptyState } from "../common/EmptyState";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
+import { Pagination } from "../common/Pagination";
+import { getDefaultBankPaymentMethod } from "../../lib/bankAccounts";
 import { MATERIALS, quintalToBags, getCompanyPrintDetails } from "../../lib/constants";
 import {
   formatCurrency,
   formatNumber,
   formatDateWithDay,
+  formatShortDateWithDay,
   formatTime,
   formatGregorianDateWithDay,
   todayISO,
@@ -36,6 +40,7 @@ import {
   computeMaterialPurchasePriceChanges,
   getMaterialPurchaseLivePriceComparison,
 } from "../../lib/priceChange";
+import { groupSupplierPayments } from "../../lib/supplierPaymentGrouping";
 
 interface SupplierSummary {
   supplier_name: string;
@@ -60,6 +65,7 @@ export function MaterialPurchaseView() {
     payMaterialPurchase,
     paySupplierBalance,
     deleteMaterialPurchase,
+    deleteMaterialPurchasesBulk,
     machines,
     getCementStock,
   } = useData();
@@ -76,7 +82,7 @@ export function MaterialPurchaseView() {
   // "page2" = Supplier List (Balances & Qty) & Credit/Partial Purchases
   const [activePurchasePage, setActivePurchasePage] = useState<"page1" | "page2">("page1");
   const [listPageNumber, setListPageNumber] = useState<number>(1);
-  const ITEMS_PER_PAGE = 10;
+  const ITEMS_PER_PAGE = 50;
 
   const initialPurchaseDraft = useMemo(() => loadDraft<any>("material_purchase"), []);
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialPurchaseDraft?.isOpen));
@@ -85,6 +91,8 @@ export function MaterialPurchaseView() {
   );
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialPurchaseDraft?.isOpen));
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [filterMat, setFilterMat] = useState<string>("all");
   const [filterMachine, setFilterMachine] = useState<string>("all");
@@ -118,7 +126,7 @@ export function MaterialPurchaseView() {
   }, [ledgerSupplierName]);
 
   const [payAmountInput, setPayAmountInput] = useState<number | "">("");
-  const [payMethodInput, setPayMethodInput] = useState<"Cash" | "Transfer" | "">("");
+  const [payMethodInput, setPayMethodInput] = useState<PaymentMethod | "">("");
   const [payRefInput, setPayRefInput] = useState<string>("");
 
   const [formData, setFormData] = useState<{
@@ -132,7 +140,7 @@ export function MaterialPurchaseView() {
     unit_price: number;
     payment_status: "Paid" | "Partial" | "Credit";
     paid_amount: number;
-    payment_method: "Cash" | "Transfer" | "";
+    payment_method: PaymentMethod | "";
     unloaded_by_labour: boolean;
     reference_no: string;
     notes: string;
@@ -323,11 +331,18 @@ export function MaterialPurchaseView() {
       "desc",
       (sp) => sp.created_at
     );
+    const groupedPayments = sortByDateOrder(
+      groupSupplierPayments(recordedPayments, purchases, []),
+      (g) => g.date,
+      "desc",
+      (g) => g.createdAt
+    );
     return {
       summary,
       purchases,
       unpaidPurchases,
       recordedPayments,
+      groupedPayments,
     };
   }, [ledgerSupplierName, supplierList, materialPurchases, supplierPayments, getPurchasePaymentInfo]);
 
@@ -396,7 +411,7 @@ export function MaterialPurchaseView() {
       unit_price: mp.unit_price,
       payment_status: payInfo.status,
       paid_amount: payInfo.status === "Partial" ? payInfo.paid : ("" as unknown as number),
-      payment_method: mp.payment_method || "Transfer",
+      payment_method: mp.payment_method || getDefaultBankPaymentMethod(company),
       unloaded_by_labour: mp.unloaded_by_labour !== false,
       reference_no: mp.reference_no || "",
       notes: mp.notes || "",
@@ -463,7 +478,7 @@ export function MaterialPurchaseView() {
       total_price: liveTotal,
       payment_status: formData.payment_status,
       paid_amount: livePaidAmount,
-      payment_method: (formData.payment_method || "Transfer") as "Cash" | "Transfer",
+      payment_method: (formData.payment_method || getDefaultBankPaymentMethod(company)) as PaymentMethod,
       unloaded_by_labour: formData.material_name === "Cement" ? formData.unloaded_by_labour : false,
       reference_no: formData.reference_no,
       notes: formData.notes,
@@ -559,12 +574,40 @@ export function MaterialPurchaseView() {
       .sort((a, b) => compareByDate(a.date, b.date, dateSortOrder, a.created_at, b.created_at));
   }, [materialPurchases, activePurchasePage, filterSupplier, filterPaymentStatus, filterMat, filterMachine, search, machines, dateSortOrder]);
 
-  const totalPages = Math.max(2, Math.ceil(filtered.length / ITEMS_PER_PAGE));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ITEMS_PER_PAGE));
   const currentPage = Math.min(listPageNumber, totalPages);
   const paginatedItems = useMemo(() => {
     const start = (currentPage - 1) * ITEMS_PER_PAGE;
     return filtered.slice(start, start + ITEMS_PER_PAGE);
   }, [filtered, currentPage]);
+
+  useEffect(() => {
+    const validIds = new Set(materialPurchases.map((mp) => mp.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [materialPurchases]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const visibleIds = useMemo(() => paginatedItems.map((mp) => mp.id), [paginatedItems]);
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedSet.has(id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      if (allVisibleSelected) {
+        const visibleSet = new Set(visibleIds);
+        return prev.filter((id) => !visibleSet.has(id));
+      }
+      const next = new Set(prev);
+      visibleIds.forEach((id) => next.add(id));
+      return Array.from(next);
+    });
+  };
 
   const totalExpenditure = filtered.reduce((acc, mp) => acc + mp.total_price, 0);
   const totalPaidAmount = filtered.reduce((acc, mp) => acc + getPurchasePaymentInfo(mp).paid, 0);
@@ -891,6 +934,31 @@ export function MaterialPurchaseView() {
         </div>
       </div>
 
+      {selectedIds.length > 0 && (
+        <div className="sticky top-2 z-20 rounded border border-slate-900 bg-slate-900 px-3.5 py-2.5 text-white flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-black">
+              {selectedIds.length} purchase {selectedIds.length === 1 ? "record" : "records"} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="rounded border border-white/30 px-2 py-0.5 text-[11px] font-bold hover:bg-white/10 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => setBulkDeleteOpen(true)}
+            className="bg-rose-600 text-white hover:bg-rose-700"
+          >
+            Bulk Delete Selected ({selectedIds.length})
+          </Button>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <EmptyState
           title={
@@ -914,38 +982,62 @@ export function MaterialPurchaseView() {
           {/* Desktop Table */}
           <div className="fiseha-card hidden overflow-hidden lg:block">
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+              <table className="w-full text-xs">
                 <thead>
-                  <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-xs uppercase text-muted-foreground font-semibold">
-                    <th className="px-3 py-2.5 text-left">Date</th>
-                    <th className="px-3 py-2.5 text-left">Machine</th>
-                    <th className="px-3 py-2.5 text-left">Material</th>
-                    <th className="px-3 py-2.5 text-left">Supplier</th>
-                    <th className="px-3 py-2.5 text-right">Quantity</th>
-                    <th className="px-3 py-2.5 text-right">Unit Price</th>
-                    <th className="px-3 py-2.5 text-right font-bold text-foreground">Total Cost</th>
-                    <th className="px-3 py-2.5 text-center">Payment Status</th>
-                    <th className="px-3 py-2.5 text-right">Paid / Balance</th>
-                    <th className="px-3 py-2.5 text-right">Action</th>
+                  <tr className="border-b border-border bg-slate-50/50 dark:bg-white/5 text-[11px] uppercase text-muted-foreground font-semibold">
+                    <th className="w-8 px-1.5 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        aria-label="Select all material purchases on page"
+                        className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                      />
+                    </th>
+                    <th className="w-px whitespace-nowrap px-2 py-2.5 text-left">Date</th>
+                    <th className="w-px whitespace-nowrap px-1.5 py-2.5 text-left">Mach</th>
+                    <th className="px-2 py-2.5 text-left">Material</th>
+                    <th className="px-2 py-2.5 text-left">Supplier</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Qty</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Unit Price</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap font-bold text-foreground">Total Cost</th>
+                    <th className="px-2 py-2.5 text-center whitespace-nowrap">Status / Method</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Paid / Due</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
                   {paginatedItems.map((mp) => {
                     const locLabel = getMachineLabel(mp.machine_id);
                     const payInfo = getPurchasePaymentInfo(mp);
+                    const isSelected = selectedSet.has(mp.id);
                     return (
-                      <tr key={mp.id} className="hover:bg-white/40 dark:hover:bg-white/5 transition">
-                        <td className="px-3 py-3 whitespace-nowrap text-xs text-muted-foreground">
-                          <div>{formatDateWithDay(mp.date)}</div>
+                      <tr key={mp.id} className={`transition ${isSelected ? "bg-amber-50/70" : "hover:bg-white/40 dark:hover:bg-white/5"}`}>
+                        <td className="px-1.5 py-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(mp.id)}
+                            aria-label={`Select purchase ${mp.material_name} ${mp.supplier_name}`}
+                            className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                          />
+                        </td>
+                        <td
+                          className="w-px whitespace-nowrap px-2 py-2.5 text-muted-foreground"
+                          title={formatDateWithDay(mp.date)}
+                        >
+                          <div className="font-medium text-foreground">
+                            {formatShortDateWithDay(mp.date)}
+                          </div>
                           {formatTime(mp.created_at) && (
                             <span className="block text-[10px] font-mono text-muted-foreground/80">
                               {formatTime(mp.created_at)}
                             </span>
                           )}
                         </td>
-                        <td className="px-3 py-3 whitespace-nowrap text-xs">
+                        <td className="w-px whitespace-nowrap px-1.5 py-2.5">
                           <span
-                            className={`inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold ${
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold ${
                               locLabel === "M1"
                                 ? "bg-blue-100 text-blue-700"
                                 : locLabel === "M2"
@@ -956,28 +1048,28 @@ export function MaterialPurchaseView() {
                             {locLabel}
                           </span>
                         </td>
-                        <td className="px-3 py-3 font-bold text-foreground whitespace-nowrap">
-                          <span className="flex items-center gap-1.5">
-                            <span className="h-2 w-2 rounded-full bg-primary/70" />
-                            {mp.material_name}
+                        <td className="px-2 py-2.5 font-bold text-foreground max-w-[130px] whitespace-normal break-words leading-snug">
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            <span className="h-1.5 w-1.5 rounded-full bg-primary/70 shrink-0" />
+                            <span>{mp.material_name}</span>
                             {mp.material_name === "Cement" && mp.cement_type && (
-                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                              <span className="text-[10px] font-bold px-1 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200">
                                 {mp.cement_type}
                               </span>
                             )}
                           </span>
                           {mp.material_name === "Cement" && mp.unit === "Quintals" && (
-                            <span className="block text-[10px] text-emerald-600 dark:text-emerald-400">
-                              +{quintalToBags(mp.quantity)} bags into {locLabel}
+                            <span className="block text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              +{quintalToBags(mp.quantity)} bags ({locLabel})
                             </span>
                           )}
                           {mp.material_name === "Cement" && mp.unloaded_by_labour !== false && (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">
+                            <span className="inline-block mt-0.5 px-1 py-0.2 rounded text-[9px] font-bold bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">
                               Labour Unloaded
                             </span>
                           )}
                         </td>
-                        <td className="px-3 py-3 font-medium text-foreground whitespace-nowrap">
+                        <td className="px-2 py-2.5 font-medium text-foreground max-w-[125px] whitespace-normal break-words leading-snug">
                           <button
                             type="button"
                             onClick={() => setLedgerSupplierName(mp.supplier_name)}
@@ -986,10 +1078,10 @@ export function MaterialPurchaseView() {
                             {mp.supplier_name}
                           </button>
                         </td>
-                        <td className="px-3 py-3 text-right tabular-nums font-bold">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums font-bold">
                           {formatNumber(mp.quantity)} {mp.unit}
                         </td>
-                        <td className="px-3 py-3 text-right tabular-nums text-muted-foreground">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums text-muted-foreground">
                           <div>{formatCurrency(mp.unit_price)}</div>
                           {priceChangeMap[mp.id] && (
                             <span
@@ -998,7 +1090,7 @@ export function MaterialPurchaseView() {
                               )}): ${formatCurrency(priceChangeMap[mp.id].previousRawPrice)} / ${
                                 priceChangeMap[mp.id].previousRawUnit
                               }`}
-                              className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums border ${
+                              className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1 py-0.2 text-[10px] font-bold tabular-nums border ${
                                 priceChangeMap[mp.id].direction === "up"
                                   ? "bg-rose-50 text-rose-700 border-rose-200"
                                   : "bg-emerald-50 text-emerald-700 border-emerald-200"
@@ -1012,12 +1104,12 @@ export function MaterialPurchaseView() {
                             </span>
                           )}
                         </td>
-                        <td className="px-3 py-3 text-right tabular-nums font-black text-foreground">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums font-black text-foreground">
                           {formatCurrency(mp.total_price)}
                         </td>
-                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-center max-w-[125px] whitespace-normal break-words leading-snug">
                           <span
-                            className={`inline-flex items-center rounded px-2.5 py-0.5 text-[10px] font-bold ${
+                            className={`inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold ${
                               payInfo.status === "Paid"
                                 ? "bg-emerald-100 text-emerald-700"
                                 : payInfo.status === "Partial"
@@ -1025,16 +1117,16 @@ export function MaterialPurchaseView() {
                                 : "bg-rose-100 text-rose-700"
                             }`}
                           >
-                            {payInfo.status === "Paid" ? "Paid in Full" : payInfo.status}
+                            {payInfo.status === "Paid" ? "Paid" : payInfo.status}
                           </span>
                           <span className="block text-[10px] text-muted-foreground mt-0.5">
                             {mp.payment_method}
                             {mp.reference_no ? ` • ${mp.reference_no}` : ""}
                           </span>
                         </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums text-xs">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums">
                           <div className="font-bold text-emerald-600 dark:text-emerald-400">
-                            Paid: {formatCurrency(payInfo.paid)}
+                            {formatCurrency(payInfo.paid)}
                           </div>
                           {payInfo.balance > 0 && (
                             <div className="font-bold text-rose-600 dark:text-rose-400">
@@ -1042,13 +1134,13 @@ export function MaterialPurchaseView() {
                             </div>
                           )}
                         </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1">
                             <button
                               type="button"
                               onClick={() => handleOpenEdit(mp)}
                               title="Edit Material Purchase"
-                              className="px-2 py-0.5 rounded border border-slate-300 text-foreground hover:bg-slate-100 text-[10px] font-bold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded border border-slate-300 text-foreground hover:bg-slate-100 text-[10px] font-bold cursor-pointer"
                             >
                               Edit
                             </button>
@@ -1056,7 +1148,7 @@ export function MaterialPurchaseView() {
                               type="button"
                               onClick={() => setLedgerSupplierName(mp.supplier_name)}
                               title="Supplier Ledger & Receipt"
-                              className="px-2 py-0.5 rounded border border-slate-300 text-foreground hover:bg-slate-100 text-[10px] font-bold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded border border-slate-300 text-foreground hover:bg-slate-100 text-[10px] font-bold cursor-pointer"
                             >
                               Ledger
                             </button>
@@ -1064,7 +1156,7 @@ export function MaterialPurchaseView() {
                               <button
                                 type="button"
                                 onClick={() => handleOpenPayModal(mp)}
-                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
                               >
                                 Pay
                               </button>
@@ -1072,7 +1164,7 @@ export function MaterialPurchaseView() {
                             <button
                               type="button"
                               onClick={() => setDeleteId(mp.id)}
-                              className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[10px] font-bold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[10px] font-bold cursor-pointer"
                             >
                               Delete
                             </button>
@@ -1084,14 +1176,14 @@ export function MaterialPurchaseView() {
                 </tbody>
                 <tfoot>
                   <tr className="border-t-2 border-primary/20 bg-primary/5 font-bold">
-                    <td className="px-3 py-2.5" colSpan={6}>
+                    <td className="px-2 py-2.5" colSpan={7}>
                       Total Purchases ({filtered.length} entries)
                     </td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-foreground text-base">
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums text-foreground text-sm">
                       {formatCurrency(totalExpenditure)}
                     </td>
-                    <td className="px-3 py-2.5"></td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-xs">
+                    <td className="px-2 py-2.5"></td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap tabular-nums text-xs">
                       <span className="text-emerald-600 dark:text-emerald-400 block">
                         Paid: {formatCurrency(totalPaidAmount)}
                       </span>
@@ -1101,7 +1193,7 @@ export function MaterialPurchaseView() {
                         </span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5"></td>
+                    <td className="px-2 py-2.5"></td>
                   </tr>
                 </tfoot>
               </table>
@@ -1114,18 +1206,26 @@ export function MaterialPurchaseView() {
               const locLabel = getMachineLabel(mp.machine_id);
               const payInfo = getPurchasePaymentInfo(mp);
               return (
-                <div key={mp.id} className="fiseha-card p-4 space-y-2.5">
+                <div key={mp.id} className={`fiseha-card p-4 space-y-2.5 ${selectedSet.has(mp.id) ? "ring-2 ring-slate-900 bg-amber-50/40" : ""}`}>
                   <div className="flex items-start justify-between">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-bold text-foreground text-base">
-                          {mp.material_name}
-                          {mp.material_name === "Cement" && mp.cement_type && (
-                            <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200">
-                              {mp.cement_type}
-                            </span>
-                          )}
-                        </h3>
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={selectedSet.has(mp.id)}
+                        onChange={() => toggleSelectOne(mp.id)}
+                        aria-label={`Select purchase ${mp.material_name} ${mp.supplier_name}`}
+                        className="mt-1 h-4 w-4 rounded border-slate-300 cursor-pointer shrink-0"
+                      />
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-foreground text-base">
+                            {mp.material_name}
+                            {mp.material_name === "Cement" && mp.cement_type && (
+                              <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                                {mp.cement_type}
+                              </span>
+                            )}
+                          </h3>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
                             locLabel === "M1"
@@ -1153,6 +1253,7 @@ export function MaterialPurchaseView() {
                         {mp.supplier_name} • {formatDateWithDay(mp.date)}
                         {formatTime(mp.created_at) ? ` · ${formatTime(mp.created_at)}` : ""}
                       </p>
+                      </div>
                     </div>
                     <div className="flex items-center gap-1">
                       <button
@@ -1231,53 +1332,13 @@ export function MaterialPurchaseView() {
             })}
           </div>
 
-          {/* Bottom Two-Page Pagination Controls */}
-          <div className="fiseha-card p-3 flex items-center justify-between">
-            <span className="text-xs text-muted-foreground font-semibold">
-              Showing Page <span className="font-black text-foreground">{currentPage}</span> of{" "}
-              <span className="font-black text-foreground">{totalPages}</span> ({filtered.length} records)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={currentPage <= 1}
-                onClick={() => setListPageNumber((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center px-2.5 py-1.5 rounded border border-border text-xs font-bold text-foreground disabled:opacity-40 cursor-pointer"
-              >
-                &lt; Prev
-              </button>
-              <button
-                type="button"
-                onClick={() => setListPageNumber(1)}
-                className={`px-3 py-1.5 rounded text-xs font-black cursor-pointer ${
-                  currentPage === 1
-                    ? "bg-primary text-primary-foreground"
-                    : "bg-black/5 text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                1
-              </button>
-              <button
-                type="button"
-                onClick={() => setListPageNumber(2)}
-                className={`px-3 py-1.5 rounded text-xs font-black cursor-pointer ${
-                  currentPage === 2
-                    ? "bg-primary text-primary-foreground"
-                    : "bg-black/5 text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                2
-              </button>
-              <button
-                type="button"
-                disabled={currentPage >= totalPages}
-                onClick={() => setListPageNumber((p) => Math.min(totalPages, p + 1))}
-                className="inline-flex items-center px-2.5 py-1.5 rounded border border-border text-xs font-bold text-foreground disabled:opacity-40 cursor-pointer"
-              >
-                Next &gt;
-              </button>
-            </div>
-          </div>
+          <Pagination
+            currentPage={currentPage}
+            totalPages={totalPages}
+            totalItems={filtered.length}
+            pageSize={ITEMS_PER_PAGE}
+            onPageChange={setListPageNumber}
+          />
         </>
       )}
 
@@ -1515,9 +1576,9 @@ export function MaterialPurchaseView() {
               {ledgerFilter === "all" && (
                 <div className="no-print print:hidden">
                   <h4 className="text-xs font-black text-foreground mb-2">
-                    2. Payment Installment Receipts ({activeLedgerSupplier.recordedPayments.length})
+                    2. Payment Installment Receipts ({activeLedgerSupplier.groupedPayments.length})
                   </h4>
-                  {activeLedgerSupplier.recordedPayments.length === 0 ? (
+                  {activeLedgerSupplier.groupedPayments.length === 0 ? (
                     <p className="text-xs text-muted-foreground italic p-3 border border-border rounded-lg">
                       No separate payment receipts logged yet.
                     </p>
@@ -1534,21 +1595,25 @@ export function MaterialPurchaseView() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border/60">
-                          {activeLedgerSupplier.recordedPayments.map((sp) => (
-                            <tr key={sp.id}>
+                          {activeLedgerSupplier.groupedPayments.map((grp) => (
+                            <tr key={grp.groupId}>
                               <td className="p-2 whitespace-nowrap">
-                                {formatDateWithDay(sp.date)}
-                                {formatTime(sp.created_at) && (
+                                {formatDateWithDay(grp.date)}
+                                {formatTime(grp.createdAt) && (
                                   <span className="block text-[10px] font-mono text-slate-500">
-                                    {formatTime(sp.created_at)}
+                                    {formatTime(grp.createdAt)}
                                   </span>
                                 )}
                               </td>
-                              <td className="p-2 font-bold">{sp.method}</td>
-                              <td className="p-2 font-mono">{sp.reference_no || "-"}</td>
-                              <td className="p-2 text-muted-foreground">{sp.notes || "-"}</td>
+                              <td className="p-2 font-bold">{grp.method}</td>
+                              <td className="p-2 font-mono">{grp.reference || "-"}</td>
+                              <td className="p-2 text-muted-foreground">
+                                {grp.isBulk
+                                  ? `Combined payment (${grp.purchaseIds.length || grp.payments.length} purchases)${grp.notes ? ` · ${grp.notes}` : ""}`
+                                  : grp.notes || "-"}
+                              </td>
                               <td className="p-2 text-right font-black text-emerald-600 tabular-nums">
-                                {formatCurrency(sp.amount)}
+                                {formatCurrency(grp.totalAmount)}
                               </td>
                             </tr>
                           ))}
@@ -1917,15 +1982,13 @@ export function MaterialPurchaseView() {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="fiseha-label">Payment Method *</label>
-                    <select
+                    <PaymentMethodSelect
                       required
                       value={formData.payment_method}
-                      onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Transfer" | "" })}
+                      paymentAmount={!editingPurchaseId ? livePaidAmount : undefined}
+                      onChange={(method) => setFormData({ ...formData, payment_method: method })}
                       className="fiseha-input font-bold"
-                    >
-                      <option value="">-- Select Payment Method --</option>
-                      <option value="Transfer">Bank Transfer</option>
-                    </select>
+                    />
                   </div>
                   <div>
                     <label className="fiseha-label">Reference / Bank Slip #</label>
@@ -2016,15 +2079,13 @@ export function MaterialPurchaseView() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
-                  <select
+                  <PaymentMethodSelect
                     required
                     value={payMethodInput}
-                    onChange={(e) => setPayMethodInput(e.target.value as "Transfer" | "")}
+                    paymentAmount={Number(payAmountInput) || 0}
+                    onChange={(method) => setPayMethodInput(method)}
                     className="fiseha-input font-bold"
-                  >
-                    <option value="">-- Select Payment Method --</option>
-                    <option value="Transfer">Bank Transfer</option>
-                  </select>
+                  />
                 </div>
                 <div>
                   <label className="fiseha-label">Reference #</label>
@@ -2117,6 +2178,23 @@ export function MaterialPurchaseView() {
           if (deleteId) {
             deleteMaterialPurchase(deleteId);
             setDeleteId(null);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => !open && setBulkDeleteOpen(false)}
+        title={`Delete ${selectedIds.length} Selected Purchases?`}
+        description="Deleting selected records will also reverse linked bank payments and deduct any Cement bags added by those purchases."
+        confirmLabel={`Delete ${selectedIds.length} Records`}
+        onConfirm={() => {
+          if (selectedIds.length > 0) {
+            const ok = deleteMaterialPurchasesBulk(selectedIds);
+            if (ok) {
+              setSelectedIds([]);
+              setBulkDeleteOpen(false);
+            }
           }
         }}
       />

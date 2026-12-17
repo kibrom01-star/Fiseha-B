@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { useData } from "../../context/DataContext";
 import type { ProformaInvoice, ProformaItem } from "../../types";
 import { PageHeader } from "../common/PageHeader";
@@ -10,7 +11,6 @@ import {
   formatCurrency,
   formatNumber,
   formatDateWithDay,
-  isoDate,
   todayISO,
   getNextSequentialCode,
   normalizeEntityKey,
@@ -27,38 +27,15 @@ import {
   FISEHA_DRAFTS_HYDRATED_EVENT,
   loadDraft,
   saveDraft,
-  saveKvMirror,
 } from "../../lib/draftStorage";
 import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
-import { FISEHA_EXTRAS_RESTORED_EVENT } from "../../lib/backupExtras";
 
-const PROFORMA_STORAGE_KEY = "fiseha_proforma_invoices_v1";
 const VAT_RATE = 0.15;
 
 export const PROFORMA_TRANSPORT_TEXT: Record<"excluded" | "included", string> = {
   excluded: "Quoted prices exclude transportation costs.",
   included: "Quoted prices include transportation costs.",
 };
-
-function loadProformas(): ProformaInvoice[] {
-  try {
-    const raw = localStorage.getItem(PROFORMA_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function addDaysISO(dateISO: string, days: number): string {
-  const src = dateISO && /^\d{4}-\d{2}-\d{2}$/.test(dateISO) ? dateISO : todayISO();
-  const [y, m, d] = src.split("-").map(Number);
-  const base = new Date(y, m - 1, d);
-  if (isNaN(base.getTime())) return todayISO();
-  base.setDate(base.getDate() + Math.max(0, days));
-  return isoDate(base);
-}
 
 interface DraftRow {
   id: string;
@@ -70,10 +47,18 @@ interface DraftRow {
 }
 
 export function ProformaInvoicesView() {
-  const { customers = [], sales = [], orders = [], hcbTypes = [], company } = useData();
+  const navigate = useNavigate();
+  const {
+    customers = [],
+    sales = [],
+    orders = [],
+    hcbTypes = [],
+    company,
+    proformaInvoices: proformas,
+    setProformaInvoices: setProformas,
+  } = useData();
   const initialDraft = useMemo(() => loadDraft<any>("proforma_invoice"), []);
 
-  const [proformas, setProformas] = useState<ProformaInvoice[]>(() => loadProformas());
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
   const [editingId, setEditingId] = useState<string | null>(() => initialDraft?.data?.editingId ?? null);
@@ -81,22 +66,9 @@ export function ProformaInvoicesView() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(PROFORMA_STORAGE_KEY, JSON.stringify(proformas));
-      saveKvMirror(PROFORMA_STORAGE_KEY, proformas);
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [proformas]);
-
   // Form state
   const [proformaNo, setProformaNo] = useState<string>(() => initialDraft?.data?.proformaNo || "");
   const [issueDate, setIssueDate] = useState<string>(() => initialDraft?.data?.issueDate || todayISO());
-  const [validityDays, setValidityDays] = useState<number>(() => initialDraft?.data?.validityDays ?? 15);
-  const [validUntil, setValidUntil] = useState<string>(
-    () => initialDraft?.data?.validUntil || addDaysISO(todayISO(), 15)
-  );
   const [customerId, setCustomerId] = useState<string>(() => initialDraft?.data?.customerId || "");
   const [customerName, setCustomerName] = useState<string>(() => initialDraft?.data?.customerName || "");
   const [customerPhone, setCustomerPhone] = useState<string>(() => initialDraft?.data?.customerPhone || "");
@@ -115,21 +87,15 @@ export function ProformaInvoicesView() {
     Array.isArray(initialDraft?.data?.draftRows) ? initialDraft.data.draftRows : []
   );
 
-  // Sync SQLite-hydrated or restored drafts/proformas if available
+  // Sync SQLite-hydrated drafts if available
   useEffect(() => {
     const handleHydrated = () => {
-      try {
-        const refreshed = loadProformas();
-        if (refreshed.length > 0) setProformas(refreshed);
-      } catch {}
       if (!modalOpen) {
         const d = loadDraft<any>("proforma_invoice");
         if (d?.isOpen && d.data) {
           setEditingId(d.data.editingId ?? null);
           setProformaNo(d.data.proformaNo || "");
           setIssueDate(d.data.issueDate || todayISO());
-          setValidityDays(d.data.validityDays ?? 15);
-          setValidUntil(d.data.validUntil || addDaysISO(todayISO(), 15));
           setCustomerId(d.data.customerId || "");
           setCustomerName(d.data.customerName || "");
           setCustomerPhone(d.data.customerPhone || "");
@@ -146,14 +112,9 @@ export function ProformaInvoicesView() {
         }
       }
     };
-    const handleRestored = () => {
-      setProformas(loadProformas());
-    };
     window.addEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-    window.addEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
     return () => {
       window.removeEventListener(FISEHA_DRAFTS_HYDRATED_EVENT, handleHydrated);
-      window.removeEventListener(FISEHA_EXTRAS_RESTORED_EVENT, handleRestored);
     };
   }, [modalOpen]);
 
@@ -166,8 +127,6 @@ export function ProformaInvoicesView() {
         editingId,
         proformaNo,
         issueDate,
-        validityDays,
-        validUntil,
         customerId,
         customerName,
         customerPhone,
@@ -190,8 +149,6 @@ export function ProformaInvoicesView() {
     editingId,
     proformaNo,
     issueDate,
-    validityDays,
-    validUntil,
     customerId,
     customerName,
     customerPhone,
@@ -237,8 +194,6 @@ export function ProformaInvoicesView() {
     setEditingId(null);
     setProformaNo(getNextSequentialCode(proformas.map((p) => p.proforma_no), "PRO", 3));
     setIssueDate(today);
-    setValidityDays(15);
-    setValidUntil(addDaysISO(today, 15));
     setCustomerId("");
     setCustomerName("");
     setCustomerPhone("");
@@ -268,8 +223,6 @@ export function ProformaInvoicesView() {
     setEditingId(pro.id);
     setProformaNo(pro.proforma_no);
     setIssueDate(pro.date);
-    setValidityDays(pro.validity_days ?? 15);
-    setValidUntil(pro.valid_until || addDaysISO(pro.date, pro.validity_days ?? 15));
     setCustomerId(pro.customer_id || "new");
     setCustomerName(pro.customer_name);
     setCustomerPhone(pro.customer_phone || "");
@@ -344,13 +297,6 @@ export function ProformaInvoicesView() {
 
   const handleDateChange = (newDate: string) => {
     setIssueDate(newDate);
-    setValidUntil(addDaysISO(newDate, validityDays));
-  };
-
-  const handleValidityDaysChange = (days: number) => {
-    const safeDays = Math.max(0, days);
-    setValidityDays(safeDays);
-    setValidUntil(addDaysISO(issueDate, safeDays));
   };
 
   const handleRowHcbChange = (rowId: string, hcbId: string) => {
@@ -468,7 +414,6 @@ export function ProformaInvoicesView() {
       id: isUpdatingExisting && editingId ? editingId : "pro-" + Math.random().toString(36).substring(2, 9),
       proforma_no: resolvedProformaNo,
       date: issueDate,
-      valid_until: validUntil,
       customer_id: resolvedCustomerId,
       customer_name: resolvedCustomerName,
       customer_phone: customerPhone.trim() || undefined,
@@ -478,7 +423,6 @@ export function ProformaInvoicesView() {
       subtotal_excl_vat: subtotal,
       total_vat_15: totalVat,
       grand_total_inc_vat: grandTotal,
-      validity_days: validityDays,
       transport_terms: transportTerms,
       payment_method: paymentMethod.trim() || undefined,
       account_number: accountNumber.trim() || undefined,
@@ -623,7 +567,7 @@ export function ProformaInvoicesView() {
               <thead>
                 <tr className="border-b border-border bg-slate-50/70 text-[11px] uppercase text-muted-foreground font-semibold">
                   <th className="px-3 py-2.5 text-left">Proforma #</th>
-                  <th className="px-3 py-2.5 text-left">Date / Valid</th>
+                  <th className="px-3 py-2.5 text-left">Date</th>
                   <th className="px-3 py-2.5 text-left">Customer</th>
                   <th className="px-3 py-2.5 text-left">Offer Items</th>
                   <th className="px-3 py-2.5 text-right">Subtotal</th>
@@ -640,11 +584,6 @@ export function ProformaInvoicesView() {
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap">
                       <div className="font-semibold text-foreground">{formatDateWithDay(pro.date)}</div>
-                      {pro.valid_until && (
-                        <span className="block text-[10px] text-muted-foreground">
-                          Valid: {formatDateWithDay(pro.valid_until)}
-                        </span>
-                      )}
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap">
                       <div className="font-bold text-foreground">{pro.customer_name}</div>
@@ -681,6 +620,22 @@ export function ProformaInvoicesView() {
                     </td>
                     <td className="px-3 py-3 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => navigate("/orders", { state: { fromProforma: pro } })}
+                          title="Convert Proforma offer into a Customer Order"
+                          className="px-2 py-1 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold cursor-pointer"
+                        >
+                          → Order
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigate("/sales", { state: { fromProforma: pro } })}
+                          title="Convert Proforma offer directly into a Sale / GDN"
+                          className="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer"
+                        >
+                          → Sale
+                        </button>
                         <button
                           type="button"
                           onClick={() => setPrintingProforma(pro)}
@@ -741,7 +696,7 @@ export function ProformaInvoicesView() {
 
             <div className="p-4 overflow-y-auto space-y-4 text-xs">
               {/* Header Info */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="fiseha-label">Proforma # *</label>
                   <input
@@ -754,22 +709,6 @@ export function ProformaInvoicesView() {
                 <div>
                   <label className="fiseha-label">Offer Date *</label>
                   <EthiopianDateInput value={issueDate} onChange={handleDateChange} />
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="fiseha-label">Valid (Days)</label>
-                    <input
-                      type="number"
-                      min="1"
-                      value={validityDays}
-                      onChange={(e) => handleValidityDaysChange(Number(e.target.value) || 0)}
-                      className="fiseha-input font-bold"
-                    />
-                  </div>
-                  <div>
-                    <label className="fiseha-label">Valid Until</label>
-                    <EthiopianDateInput value={validUntil} onChange={setValidUntil} compact />
-                  </div>
                 </div>
               </div>
 

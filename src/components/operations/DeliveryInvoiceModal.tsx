@@ -8,6 +8,7 @@ import {
   formatGregorianDateWithDay,
   getSequentialInvoiceBatch,
   getNextCustomerInvoiceNumber,
+  toGdnDocumentNumber,
 } from "../../lib/format";
 import { amountInEnglishWords } from "../../lib/amountInWords";
 import { normalizeLegacyHcbDescription, getCompanyPrintDetails } from "../../lib/constants";
@@ -55,6 +56,10 @@ export interface DeliveryInvoiceData {
   loadedFrom?: string;
   notes?: string;
   isBlankTemplate?: boolean;
+  withVat?: boolean;
+  withWht?: boolean;
+  whtAmount?: number;
+  grossTotal?: number;
 }
 
 export function createBlankDirectSaleTemplate(
@@ -99,7 +104,7 @@ function formatProductDescription(code?: string, desc?: string): string {
 }
 
 export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProps) {
-  const { company, sales } = useData();
+  const { company, sales, orders, customers } = useData();
   const [printMode, setPrintMode] = useState<"three" | "two" | "single">("three");
   const [blankInvoiceCount, setBlankInvoiceCount] = useState<1 | 2 | 3 | 4>(1);
 
@@ -127,12 +132,16 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
 
   const totalQty =
     lineItems.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0) || data.quantity;
+  const lineItemsGross = lineItems.reduce(
+    (sum, item) => sum + (item.totalPrice ?? (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)),
+    0
+  );
+  const whtAmount =
+    data.withVat && data.withWht ? Math.max(0, Number(data.whtAmount) || 0) : 0;
+  const grossAmount =
+    data.grossTotal ?? (lineItemsGross > 0 ? lineItemsGross : (data.totalPrice ?? 0) + whtAmount);
   const totalAmount =
-    data.totalPrice ??
-    lineItems.reduce(
-      (sum, item) => sum + (item.totalPrice ?? (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)),
-      0
-    );
+    data.totalPrice ?? Math.max(0, grossAmount - whtAmount);
   const copiesToRender: readonly string[] =
     printMode === "three"
       ? THREE_COPY_LABELS
@@ -155,17 +164,23 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
   } = getCompanyPrintDetails(company);
   const isBlank = Boolean(data.isBlankTemplate);
   const effectiveCustomerName = isBlank ? data.customerName?.trim() || "" : data.customerName;
+  const normalizedDataInvoiceNo = toGdnDocumentNumber(data.invoiceNo);
+  const allKnownInvoiceNos = [
+    ...sales.map((s) => s.invoice_no),
+    ...orders.flatMap((o) => (o.dispatches || []).map((d) => d.sale_invoice_no)),
+  ];
   const startingBlankInvoiceNo = isBlank
-    ? data.invoiceNo?.trim() ||
+    ? normalizedDataInvoiceNo ||
       getNextCustomerInvoiceNumber(
-        sales.map((s) => s.invoice_no),
+        allKnownInvoiceNos,
         effectiveCustomerName,
-        3
+        3,
+        customers
       )
-    : data.invoiceNo || "DEL-INV";
+    : normalizedDataInvoiceNo || "GDN";
   const batchInvoiceNos = isBlank
     ? getSequentialInvoiceBatch(startingBlankInvoiceNo, blankInvoiceCount)
-    : [data.invoiceNo || "DEL-INV"];
+    : [normalizedDataInvoiceNo || "GDN"];
   const sheetsToRender = batchInvoiceNos.flatMap((invNo, batchIdx) =>
     copiesToRender.map((copyLabel, copyIdx) => ({
       invNo,
@@ -227,10 +242,10 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
               <span
                 className="invoice-diagonal-watermark-text block font-black uppercase text-center whitespace-nowrap"
                 style={{
-                  transform: "rotate(-32deg)",
-                  fontSize: "clamp(2.25rem, 6vw, 3.4rem)",
-                  lineHeight: 1.05,
-                  letterSpacing: "0.14em",
+                  transform: "rotate(-34deg)",
+                  fontSize: "clamp(6rem, 17vw, 10.5rem)",
+                  lineHeight: 1,
+                  letterSpacing: "0.2em",
                   color: "#bfc8d4",
                 }}
               >
@@ -257,7 +272,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
 
               <div className="flex items-baseline justify-between gap-4 pt-2 border-t border-slate-400">
                 <h2 className="text-sm sm:text-base font-black text-slate-950 font-sans tracking-wider uppercase">
-                  DIRECT SALE INVOICE
+                  GOODS DELIVERY NOTE
                 </h2>
                 <div className="text-right">
                   <p className="text-lg sm:text-xl font-black text-slate-950 font-mono tracking-tight leading-none">
@@ -412,20 +427,37 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
             <div className="pt-4 border-t border-slate-400 grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-5 text-[11px] text-slate-800 font-sans">
               <div>
                 <p className="font-bold text-slate-950 uppercase">Issued By ({companyName})</p>
-                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-                <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+                <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                  ያወጣው / ያስረከበው ({companyName})
+                </p>
+                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-1.5" />
+                <p className="text-[10px] text-slate-700 mt-1">
+                  Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+                </p>
               </div>
               <div>
                 <p className="font-bold text-slate-950 uppercase">Transporter / Driver</p>
-                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-                <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+                <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                  አጓጓዥ / ሹፌር
+                </p>
+                <div className="h-10 border-b border-dashed border-slate-600 w-full mt-1.5" />
+                <p className="text-[10px] text-slate-700 mt-1">
+                  Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+                </p>
               </div>
               <div>
                 <p className="font-bold text-slate-950 uppercase">Site Delivery Receiver</p>
+                <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                  ተቀባይ (በሳይቱ የተረከበው)
+                </p>
                 <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1" />
-                <p className="text-[10px] text-slate-700 mt-0.5">Receiver Name</p>
+                <p className="text-[10px] text-slate-700 mt-0.5">
+                  Receiver Name <span className="text-[9px] text-slate-600">· የተቀባይ ስም</span>
+                </p>
                 <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1.5" />
-                <p className="text-[10px] text-slate-700 mt-0.5">Signature &amp; Date</p>
+                <p className="text-[10px] text-slate-700 mt-0.5">
+                  Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+                </p>
               </div>
             </div>
 
@@ -459,10 +491,10 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
             <span
               className="invoice-diagonal-watermark-text block font-black uppercase text-center whitespace-nowrap"
               style={{
-                transform: "rotate(-32deg)",
-                fontSize: "clamp(2.25rem, 6vw, 3.4rem)",
-                lineHeight: 1.05,
-                letterSpacing: "0.14em",
+                transform: "rotate(-34deg)",
+                fontSize: "clamp(6rem, 17vw, 10.5rem)",
+                lineHeight: 1,
+                letterSpacing: "0.2em",
                 color: "#bfc8d4",
               }}
             >
@@ -489,11 +521,11 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
 
             <div className="flex items-baseline justify-between gap-4 pt-2 border-t border-slate-400">
               <h2 className="text-sm sm:text-base font-black text-slate-950 font-sans tracking-wider uppercase">
-                DELIVERY INVOICE
+                GOODS DELIVERY NOTE
               </h2>
               <div className="text-right">
                 <p className="text-xl sm:text-2xl font-black text-slate-950 font-mono tracking-tight leading-none">
-                  #{data.invoiceNo || "DEL-INV"}
+                  #{normalizedDataInvoiceNo || "GDN"}
                 </p>
                 {data.tripNumber && (
                   <p className="text-xs text-slate-800 font-bold mt-1">
@@ -594,12 +626,38 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
                     {formatNumber(totalQty)} blocks
                   </td>
                   <td className="py-2 px-3 text-right text-slate-900 text-[11px] uppercase border-r border-slate-300">
-                    Total:
+                    {whtAmount > 0 ? "Gross (Incl. VAT):" : "Total:"}
                   </td>
                   <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black text-sm">
-                    {totalAmount ? formatCurrency(totalAmount) : "—"}
+                    {whtAmount > 0
+                      ? grossAmount
+                        ? formatCurrency(grossAmount)
+                        : "—"
+                      : totalAmount
+                      ? formatCurrency(totalAmount)
+                      : "—"}
                   </td>
                 </tr>
+                {whtAmount > 0 && (
+                  <>
+                    <tr className="bg-transparent border-t border-slate-300 text-xs">
+                      <td colSpan={4} className="py-1.5 px-3 text-right text-slate-800 font-semibold border-r border-slate-300">
+                        Less 3% WHT (of Before VAT {formatCurrency(grossAmount / 1.15)}):
+                      </td>
+                      <td className="py-1.5 px-3 text-right tabular-nums text-slate-950 font-bold">
+                        -{formatCurrency(whtAmount)}
+                      </td>
+                    </tr>
+                    <tr className="bg-transparent font-bold border-t-2 border-slate-900">
+                      <td colSpan={4} className="py-2 px-3 text-right text-slate-950 text-[11px] uppercase border-r border-slate-300">
+                        Net Payable Total:
+                      </td>
+                      <td className="py-2 px-3 text-right tabular-nums text-slate-950 font-black text-sm">
+                        {totalAmount ? formatCurrency(totalAmount) : "—"}
+                      </td>
+                    </tr>
+                  </>
+                )}
               </tfoot>
             </table>
 
@@ -722,21 +780,38 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
           {/* Signatures Section: Factory Dispatcher, Transporter/Driver, Site Delivery Receiver */}
           <div className="pt-5 border-t border-slate-400 grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-5 text-[11px] text-slate-800 font-sans">
             <div>
-              <p className="font-bold text-slate-950 uppercase">Dispatched By ({companyName})</p>
-              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-              <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+              <p className="font-bold text-slate-950 uppercase">Issued / Dispatched By ({companyName})</p>
+              <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                ያወጣው / ያስረከበው ({companyName})
+              </p>
+              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-1.5" />
+              <p className="text-[10px] text-slate-700 mt-1">
+                Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+              </p>
             </div>
             <div>
               <p className="font-bold text-slate-950 uppercase">Transporter / Driver</p>
-              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-2" />
-              <p className="text-[10px] text-slate-700 mt-1">Signature &amp; Date</p>
+              <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                አጓጓዥ / ሹፌር
+              </p>
+              <div className="h-10 border-b border-dashed border-slate-600 w-full mt-1.5" />
+              <p className="text-[10px] text-slate-700 mt-1">
+                Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+              </p>
             </div>
             <div>
               <p className="font-bold text-slate-950 uppercase">Site Delivery Receiver</p>
+              <p className="text-[9.5px] font-semibold text-slate-700 leading-tight mt-0.5">
+                ተቀባይ (በሳይቱ የተረከበው)
+              </p>
               <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1" />
-              <p className="text-[10px] text-slate-700 mt-0.5">Receiver Name</p>
+              <p className="text-[10px] text-slate-700 mt-0.5">
+                Receiver Name <span className="text-[9px] text-slate-600">· የተቀባይ ስም</span>
+              </p>
               <div className="h-5 border-b border-dashed border-slate-600 w-full mt-1.5" />
-              <p className="text-[10px] text-slate-700 mt-0.5">Signature &amp; Date</p>
+              <p className="text-[10px] text-slate-700 mt-0.5">
+                Signature &amp; Date <span className="text-[9px] text-slate-600">· ፊርማ እና ቀን</span>
+              </p>
             </div>
           </div>
 
@@ -762,7 +837,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-black uppercase text-slate-900 tracking-tight">
-                {isBlank ? "Blank Direct Sale Invoice" : "Delivery Invoice & Gate Pass"}
+                {isBlank ? "Blank Goods Delivery Note" : "Goods Delivery Note & Gate Pass"}
               </h3>
               <p className="text-xs text-slate-600 font-mono">
                 {isBlank ? (
@@ -772,7 +847,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
                         ? `${batchInvoiceNos[0]} to ${batchInvoiceNos[batchInvoiceNos.length - 1]}`
                         : batchInvoiceNos[0]
                       : "New Customer Blank Form"}{" "}
-                    · {blankInvoiceCount} invoice{blankInvoiceCount === 1 ? "" : "s"} ×{" "}
+                    · {blankInvoiceCount} GDN{blankInvoiceCount === 1 ? "" : "s"} ×{" "}
                     {copiesToRender.length} cop{copiesToRender.length === 1 ? "y" : "ies"} ={" "}
                     {sheetsToRender.length} sheet{sheetsToRender.length === 1 ? "" : "s"}
                   </>
@@ -837,7 +912,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
                   ? "Print 3 Copies"
                   : printMode === "two"
                   ? "Print 2 Copies"
-                  : "Print Delivery Invoice"}
+                  : "Print Goods Delivery Note"}
               </button>
               <button
                 type="button"
@@ -853,7 +928,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-bold uppercase text-slate-600">
-                  Next Invoices:
+                  Next GDNs:
                 </span>
                 <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-xs font-bold">
                   {([1, 2, 3, 4] as const).map((cnt, idx) => (
@@ -869,7 +944,7 @@ export function DeliveryInvoiceModal({ data, onClose }: DeliveryInvoiceModalProp
                           : "text-slate-700 hover:bg-slate-100"
                       }`}
                     >
-                      {cnt} {cnt === 1 ? "Inv" : "Invs"}
+                      {cnt} {cnt === 1 ? "GDN" : "GDNs"}
                     </button>
                   ))}
                 </div>

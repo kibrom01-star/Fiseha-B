@@ -10,6 +10,7 @@ import {
   snoozeBackupReminder,
   type StorageLike,
 } from "./backupExtras";
+import { clearAllDrafts, FORM_DRAFTS_STORAGE_KEY } from "./draftStorage";
 
 function createMemoryStorage(initial: Record<string, string> = {}): StorageLike {
   const data = new Map<string, string>(Object.entries(initial));
@@ -132,5 +133,16 @@ describe("backup reminder scheduling", () => {
       storage: store,
     });
     assert.equal(afterBackup.shouldRemind, false);
+  });
+
+  it("clears form drafts cleanly when clearAllDrafts is called", () => {
+    const store = createMemoryStorage({
+      [FORM_DRAFTS_STORAGE_KEY]: JSON.stringify({
+        sale_form: { key: "sale_form", label: "Sale Invoice", route: "/sales", isOpen: true, updatedAt: 1, data: {} },
+      }),
+    });
+    assert.ok(store.getItem(FORM_DRAFTS_STORAGE_KEY));
+    clearAllDrafts(store);
+    assert.equal(store.getItem(FORM_DRAFTS_STORAGE_KEY), null);
   });
 });

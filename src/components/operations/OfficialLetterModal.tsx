@@ -40,6 +40,9 @@ export function OfficialLetterModal({
     phone: companyPhone,
     email: companyEmail,
     address: companyAddress,
+    subcity: companySubcity,
+    woreda: companyWoreda,
+    houseNo: companyHouseNo,
     tin: companyTin,
   } = getCompanyPrintDetails(company);
 
@@ -64,9 +67,9 @@ export function OfficialLetterModal({
 
   const [attachAgreement, setAttachAgreement] = useState<boolean>(false);
   const [agSupplierAddress, setAgSupplierAddress] = useState<string>(() => (company?.address || "").trim());
-  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => (company?.city || "").trim());
-  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>("");
-  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>("");
+  const [agSupplierCity, setAgSupplierCity] = useState<string>(() => companySubcity);
+  const [agSupplierWoreda, setAgSupplierWoreda] = useState<string>(() => companyWoreda);
+  const [agSupplierHouseNo, setAgSupplierHouseNo] = useState<string>(() => companyHouseNo);
   const [agSupplierTin, setAgSupplierTin] = useState<string>(() => companyTin);
   const [agSupplierPhone, setAgSupplierPhone] = useState<string>(() => companyPhone);
 

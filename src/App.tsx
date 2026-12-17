@@ -5,6 +5,7 @@ import { LanguageProvider } from "./context/LanguageContext";
 import { Layout } from "./components/layout/Layout";
 import { ToastContainer } from "./components/common/ToastContainer";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
+import type { UnifiedReportTab } from "./components/finance/FinancialSummaryView";
 
 // Eagerly load core dashboard view
 import { Dashboard } from "./components/dashboard/Dashboard";
@@ -55,9 +56,11 @@ const MaterialPurchaseView = lazyWithRetry(() => import("./components/materials/
 const PumicePurchaseView = lazyWithRetry(() => import("./components/materials/PumicePurchaseView"), "PumicePurchaseView");
 const MaterialStockView = lazyWithRetry(() => import("./components/materials/MaterialStockView"), "MaterialStockView");
 const ExpensesView = lazyWithRetry(() => import("./components/finance/ExpensesView"), "ExpensesView");
+const ReceiptsPaymentsView = lazyWithRetry(() => import("./components/finance/ReceiptsPaymentsView"), "ReceiptsPaymentsView");
+const TaxLedgerView = lazyWithRetry(() => import("./components/finance/TaxLedgerView"), "TaxLedgerView");
 const LabourPayrollView = lazyWithRetry(() => import("./components/finance/LabourPayrollView"), "LabourPayrollView");
 const CementOtherUseView = lazyWithRetry(() => import("./components/finance/CementOtherUseView"), "CementOtherUseView");
-const FinancialSummaryView = lazyWithRetry(() => import("./components/finance/FinancialSummaryView"), "FinancialSummaryView");
+const FinancialSummaryView = lazyWithRetry<{ defaultTab?: UnifiedReportTab }>(() => import("./components/finance/FinancialSummaryView"), "FinancialSummaryView");
 const PriceCalculatorView = lazyWithRetry(() => import("./components/finance/PriceCalculatorView"), "PriceCalculatorView");
 const SettingsView = lazyWithRetry(() => import("./components/settings/SettingsView"), "SettingsView");
 
@@ -96,6 +99,49 @@ function RouteLoadingFallback() {
 function AppContent() {
   const { isDataLoaded } = useData();
 
+  React.useEffect(() => {
+    const syncModalLock = () => {
+      const hasPopup = Boolean(
+        document.querySelector(
+          '.glass-popup, .print-modal-backdrop, div.fixed.inset-0[class*="bg-black"]'
+        )
+      );
+      document.documentElement.classList.toggle("modal-scroll-locked", hasPopup);
+      document.body.classList.toggle("modal-scroll-locked", hasPopup);
+    };
+    syncModalLock();
+    const observer = new MutationObserver(syncModalLock);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style"],
+    });
+
+    const handleGlobalClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (
+        (target.classList.contains("fixed") && (target.classList.contains("inset-0") || target.classList.contains("bg-black"))) ||
+        target.classList.contains("print-modal-backdrop")
+      ) {
+        const popupContent = target.querySelector(".glass-popup, .print-modal-content") || target.firstElementChild;
+        if (popupContent && !popupContent.contains(e.target as Node)) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          const closeBtn = target.querySelector<HTMLButtonElement>("button[aria-label='Close'], button.modal-close, button.close-btn");
+          if (closeBtn) closeBtn.click();
+        }
+      }
+    };
+    document.addEventListener("click", handleGlobalClick);
+
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("click", handleGlobalClick);
+      document.documentElement.classList.remove("modal-scroll-locked");
+      document.body.classList.remove("modal-scroll-locked");
+    };
+  }, []);
+
   if (!isDataLoaded) {
     return <StartupLoadingScreen />;
   }
@@ -127,6 +173,8 @@ function AppContent() {
                     <Route path="/pumice-purchase" element={<PumicePurchaseView />} />
                     <Route path="/material-stock" element={<MaterialStockView />} />
                     <Route path="/expenses" element={<ExpensesView />} />
+                    <Route path="/receipts-payments" element={<ReceiptsPaymentsView />} />
+                    <Route path="/tax-ledger" element={<TaxLedgerView />} />
                     <Route path="/cement-other-use" element={<CementOtherUseView />} />
                     <Route path="/labour-rates" element={<LabourPayrollView />} />
                     <Route path="/labour-payment" element={<LabourPayrollView />} />
@@ -135,6 +183,7 @@ function AppContent() {
                     <Route path="/monthly-report" element={<Navigate to="/reports?period=monthly" replace />} />
                     <Route path="/term-report" element={<Navigate to="/reports?period=term" replace />} />
                     <Route path="/yearly-report" element={<Navigate to="/reports?period=yearly" replace />} />
+                    <Route path="/bank-statement" element={<FinancialSummaryView defaultTab="bank-statement" />} />
                     <Route path="/price-calculator" element={<PriceCalculatorView />} />
                     <Route path="/settings" element={<SettingsView />} />
                     <Route path="*" element={<Navigate to="/dashboard" replace />} />

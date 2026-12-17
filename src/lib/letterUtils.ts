@@ -1,4 +1,4 @@
-import type { LetterFontSize, LetterLanguage, OfficialLetter, SupplyAgreement } from "../types";
+import type { AgreementFontSize, LetterFontSize, LetterLanguage, OfficialLetter, SupplyAgreement } from "../types";
 import { ETHIOPIAN_MONTHS, toEthiopianDate } from "./ethiopianCalendar";
 import { todayISO } from "./format";
 
@@ -11,6 +11,13 @@ export const LETTER_FONT_SIZE_OPTIONS: Array<{ value: LetterFontSize; label: str
   { value: 16, label: "16px (Medium)" },
   { value: 18, label: "18px (Large)" },
   { value: 20, label: "20px (Extra Large)" },
+];
+
+export const AGREEMENT_FONT_SIZE_OPTIONS: Array<{ value: AgreementFontSize; label: string }> = [
+  { value: 12, label: "12px (Small)" },
+  { value: 14, label: "14px (Normal)" },
+  { value: 16, label: "16px (Medium)" },
+  { value: 18, label: "18px (Large)" },
 ];
 
 export const LETTER_FONT_SIZE_CLASSES: Record<LetterFontSize, string> = {
@@ -39,6 +46,14 @@ export function normalizeFontSize(val: unknown): LetterFontSize {
     return num;
   }
   return 14;
+}
+
+export function normalizeAgreementFontSize(val: unknown): AgreementFontSize {
+  const num = Number(val);
+  if (num === 12 || num === 14 || num === 16 || num === 18) {
+    return num;
+  }
+  return 12;
 }
 
 export function mapSalutationForLanguage(current: string, targetLang: LetterLanguage): string {

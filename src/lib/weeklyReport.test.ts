@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildWeeklyReportCsv,
+  collectAvailablePeriods,
   computeWeekOverWeekComparison,
   computeWeeklyReport,
+  hasWeeklyReportActivity,
   shiftWeekStartISO,
 } from "./weeklyReport";
 import type {
@@ -12,10 +14,13 @@ import type {
   HcbType,
   LabourPayment,
   Machine,
+  ManualVatSaleRecord,
   MaterialPurchase,
   ProductionRecord,
   PumicePurchase,
   SaleRecord,
+  TaxSettlementRecord,
+  VatPurchaseRecord,
 } from "../types";
 
 const machines: Machine[] = [
@@ -566,4 +571,452 @@ test("getPeriodRangeForDate and shiftPeriodRange handle Ethiopian monthly, term,
   assert.ok(prevYear.labelEn.includes("2018"));
   assert.ok(prevYear.end < year.start);
 });
+
+test("computeWeeklyReport separates electricity, land rent, remaining expense, and office administration salary per block", () => {
+  const report = computeWeeklyReport({
+    weekStart: "2026-11-22",
+    weekEnd: "2026-11-28",
+    productions: [
+      {
+        id: "pr-split",
+        date: "2026-11-23",
+        machine_id: "m-1",
+        hcb_type_id: "hcb-20",
+        cement_bags_used: 20,
+        panels_per_cement_bag: 25,
+        total_panels: 500,
+        blocks_per_panel: 4,
+        total_blocks: 2000,
+        broken_blocks: 0,
+        good_blocks: 2000,
+        created_at: "2026-11-23T10:00:00Z",
+      },
+    ],
+    sales: [],
+    payments: [],
+    expenses: [
+      {
+        id: "ex-elec",
+        date: "2026-11-24",
+        expense_type: "Electricity",
+        title: "EEU Power Bill",
+        price: 4000,
+        paid_to: "EEU",
+        payment_method: "Transfer",
+        created_at: "2026-11-24T09:00:00Z",
+      },
+      {
+        id: "ex-rent",
+        date: "2026-11-24",
+        expense_type: "Rent",
+        title: "Land Lease",
+        price: 6000,
+        paid_to: "Landlord",
+        payment_method: "Transfer",
+        created_at: "2026-11-24T09:30:00Z",
+      },
+      {
+        id: "ex-other",
+        date: "2026-11-25",
+        expense_type: "Fuel",
+        title: "Diesel",
+        price: 2000,
+        paid_to: "NOC",
+        payment_method: "Cash",
+        created_at: "2026-11-25T09:00:00Z",
+      },
+    ],
+    materialPurchases: [
+      {
+        id: "mp-split",
+        date: "2026-11-22",
+        material_name: "Cement",
+        supplier_name: "Dangote",
+        quantity: 20,
+        unit: "Bags",
+        unit_price: 1000,
+        total_price: 20000,
+        payment_status: "Paid",
+        paid_amount: 20000,
+        payment_method: "Transfer",
+        created_at: "2026-11-22T09:00:00Z",
+      },
+    ],
+    labourPayments: [
+      {
+        id: "lp-split",
+        date: "2026-11-29",
+        week_start: "2026-11-22",
+        week_end: "2026-11-28",
+        worker_name: "Weekly Payroll",
+        labour_rate_id: "weekly",
+        labour_rate_type: "Payroll",
+        quantity_or_units: 1,
+        unit_rate: 10000,
+        total_amount: 10000,
+        payment_method: "Cash",
+        created_at: "2026-11-29T08:00:00Z",
+        items: [
+          { type: "Produce Panel", quantity: 500, rate: 12, total: 6000 },
+          { type: "Office Administration Salary", quantity: 1, rate: 4000, total: 4000 },
+        ],
+      },
+    ],
+    pumicePurchases: [],
+    hcbTypes,
+    machines,
+  });
+
+  // 2,000 good blocks:
+  // Cement = 20,000 / 2,000 = 10
+  // Factory Labour = 6,000 / 2,000 = 3
+  // Office Admin Salary = 4,000 / 2,000 = 2
+  // Electricity = 4,000 / 2,000 = 2
+  // Land Rent = 6,000 / 2,000 = 3
+  // Remaining Expense = 2,000 / 2,000 = 1
+  // Total = 10 + 3 + 2 + 2 + 3 + 1 = 21
+  assert.equal(report.unitEconomics.cementCostPerBlock, 10);
+  assert.equal(report.unitEconomics.labourPerBlock, 3);
+  assert.equal(report.unitEconomics.officeAdminSalaryPerBlock, 2);
+  assert.equal(report.unitEconomics.electricityPerBlock, 2);
+  assert.equal(report.unitEconomics.landRentPerBlock, 3);
+  assert.equal(report.unitEconomics.expensePerBlock, 1);
+  assert.equal(report.unitEconomics.totalCostPerBlock, 21);
+
+  assert.equal(report.expenses.electricityAmount, 4000);
+  assert.equal(report.expenses.landRentAmount, 6000);
+  assert.equal(report.expenses.remainingAmount, 2000);
+  assert.equal(report.labourPayments.factoryLabourAmount, 6000);
+  assert.equal(report.labourPayments.officeAdminSalaryAmount, 4000);
+});
+
+test("computeWeeklyReport treats taxSettlements as expense and computes taxPerBlock + CSV rows", () => {
+  const taxSettlements: TaxSettlementRecord[] = [
+    {
+      id: "tax-1",
+      date: "2026-11-24",
+      tax_type: "VAT Settlement",
+      tax_period: "Hidar 2019 E.C.",
+      amount_paid: 4000,
+      payment_method: "CBE - 10001234",
+      reference_no: "ERCA-001",
+      tax_office: "ERCA Branch",
+    },
+    {
+      id: "tax-out-of-range",
+      date: "2026-12-05",
+      tax_type: "Combined Tax Payment",
+      tax_period: "Tahsas 2019 E.C.",
+      amount_paid: 9999,
+      payment_method: "Cash",
+      reference_no: "ERCA-002",
+    },
+  ];
+
+  const report = computeWeeklyReport({
+    weekStart: "2026-11-22",
+    weekEnd: "2026-11-28",
+    productions: [
+      {
+        id: "pr-tax",
+        date: "2026-11-24",
+        machine_id: "m-1",
+        hcb_type_id: "hcb-15",
+        total_panels: 100,
+        broken_blocks: 0,
+        good_blocks: 2000,
+        total_blocks: 2000,
+        cement_bags_used: 40,
+        created_at: "2026-11-24T08:00:00Z",
+      },
+    ],
+    sales: [
+      {
+        id: "s-tax",
+        date: "2026-11-24",
+        customer_name: "Test Client",
+        hcb_type_id: "hcb-15",
+        quantity: 1000,
+        unit_price: 50,
+        total_price: 50000,
+        paid_amount: 50000,
+        payment_status: "Paid",
+        payment_method: "Cash",
+        created_at: "2026-11-24T10:00:00Z",
+      },
+    ],
+    payments: [],
+    expenses: [],
+    materialPurchases: [],
+    labourPayments: [],
+    pumicePurchases: [],
+    taxSettlements,
+    hcbTypes,
+    machines,
+  });
+
+  assert.equal(report.taxSettlements.count, 1);
+  assert.equal(report.taxSettlements.totalAmount, 4000);
+  assert.equal(report.profitLoss.taxCost, 4000);
+  assert.equal(report.profitLoss.totalCosts, 4000);
+  assert.equal(report.profitLoss.netProfitLoss, 46000);
+  assert.equal(report.unitEconomics.taxPerBlock, 2);
+  assert.equal(report.unitEconomics.totalCostPerBlock, 2);
+
+  const comparison = computeWeekOverWeekComparison(report, report, "weekly");
+  const csv = buildWeeklyReportCsv(report, comparison, "Fiseha Birhane");
+  assert.ok(csv.includes("Government Tax (-),1 tax payments,-4000.00"));
+  assert.ok(csv.includes("Tax / Block,2.00,ETB / block"));
+});
+
+test("computeWeeklyReport includes Manual VAT Sales and deduplicates VAT Purchases with linked expenses", () => {
+  const weekStart = "2026-11-22";
+  const weekEnd = "2026-11-28";
+
+  const sales: SaleRecord[] = [
+    {
+      id: "s-blk",
+      invoice_no: "GDN-001",
+      date: "2026-11-24",
+      customer_id: "c-1",
+      customer_name: "Builder One",
+      machine_id: "m-1",
+      hcb_type_id: "hcb-15",
+      quantity: 1000,
+      unit_price: 40,
+      total_price: 40000,
+      loading_status: "Not Loaded by Labour",
+      site_delivery: false,
+      created_at: "2026-11-24T10:00:00Z",
+    },
+  ];
+
+  const manualVatSales: ManualVatSaleRecord[] = [
+    {
+      id: "mvs-1",
+      date: "2026-11-25",
+      invoice_no: "M-INV-001",
+      customer_name: "Manual VAT Client",
+      before_vat_amount: 10000,
+      with_vat: true,
+      vat_amount: 1500,
+      with_wht: true,
+      wht_amount: 300,
+      total_amount: 11500, // net received after WHT = 11,200
+      deposit_account: "CBE - 10001234",
+      created_at: "2026-11-25T10:00:00Z",
+    },
+  ];
+
+  const expenses: ExpenseRecord[] = [
+    {
+      id: "exp-linked-1",
+      date: "2026-11-26",
+      expense_type: "% of VAT",
+      title: "5% of VAT — Quarry Fee",
+      price: 750,
+      paid_to: "Vendor A",
+      payment_method: "Deducted from VAT Return",
+      linked_vat_purchase_id: "vp-return",
+      created_at: "2026-11-26T09:00:00Z",
+    },
+  ];
+
+  const vatPurchases: VatPurchaseRecord[] = [
+    // Paid VAT purchase WITHOUT return -> counts full netPaid (115,000 - 3,000 = 112,000) in vatPurchaseCost
+    {
+      id: "vp-direct",
+      date: "2026-11-24",
+      supplier_name: "Steel Co",
+      invoice_no: "VP-001",
+      material_or_service: "Steel Bars",
+      before_vat_amount: 100000,
+      vat_amount: 15000,
+      with_wht: true,
+      wht_amount: 3000,
+      total_amount: 115000,
+      payment_status: "Paid",
+      payment_method: "CBE - 10001234",
+      return_enabled: false,
+      created_at: "2026-11-24T10:00:00Z",
+    },
+    // Paid VAT purchase WITH return + linked % of VAT expense -> already counted via exp-linked-1 (750), not double-counted
+    {
+      id: "vp-return",
+      date: "2026-11-26",
+      supplier_name: "Vendor A",
+      invoice_no: "VP-002",
+      material_or_service: "Quarry Fee",
+      before_vat_amount: 100000,
+      vat_amount: 15000,
+      with_wht: false,
+      wht_amount: 0,
+      total_amount: 115000,
+      payment_status: "Paid",
+      payment_method: "CBE - 10001234",
+      return_enabled: true,
+      return_account: "Cash",
+      vat_deduction_pct: 5,
+      vat_deduction_amount: 750,
+      returned_amount: 114250,
+      linked_expense_id: "exp-linked-1",
+      created_at: "2026-11-26T09:00:00Z",
+    },
+    // Unpaid VAT purchase -> 0 cash cost
+    {
+      id: "vp-unpaid",
+      date: "2026-11-27",
+      supplier_name: "Credit Vendor",
+      invoice_no: "VP-003",
+      material_or_service: "Machinery Parts",
+      before_vat_amount: 10000,
+      vat_amount: 1500,
+      with_wht: false,
+      wht_amount: 0,
+      total_amount: 11500,
+      payment_status: "Unpaid",
+      payment_method: "Cash",
+      return_enabled: false,
+      created_at: "2026-11-27T09:00:00Z",
+    },
+  ];
+
+  const report = computeWeeklyReport({
+    weekStart,
+    weekEnd,
+    productions: [],
+    sales,
+    payments: [],
+    expenses,
+    materialPurchases: [],
+    labourPayments: [],
+    pumicePurchases: [],
+    manualVatSales,
+    vatPurchases,
+    hcbTypes,
+    machines,
+  });
+
+  // Revenue: 40,000 block sales + 11,200 manual VAT sale net of WHT = 51,200
+  assert.equal(report.profitLoss.blockSalesRevenue, 40000);
+  assert.equal(report.profitLoss.manualVatRevenue, 11200);
+  assert.equal(report.profitLoss.revenue, 51200);
+  assert.equal(report.unitEconomics.avgSellingPrice, 40); // unchanged by non-block manual VAT sale
+  assert.equal(report.sales.transferCollected, 11200);
+  assert.equal(report.sales.totalCollected, 11200);
+
+  // Costs: 750 linked % of VAT expense + 112,000 direct VAT purchase = 112,750
+  assert.equal(report.profitLoss.expenseCost, 750);
+  assert.equal(report.profitLoss.vatPurchaseCost, 112000);
+  assert.equal(report.profitLoss.totalCosts, 112750);
+  assert.equal(report.profitLoss.netProfitLoss, 51200 - 112750);
+
+  assert.equal(report.vatPurchases.count, 3);
+  assert.equal(report.vatPurchases.paidCount, 2);
+  assert.equal(report.vatPurchases.paidOutAmount, 227000);
+  assert.equal(report.vatPurchases.returnedAmount, 114250);
+  assert.equal(report.vatPurchases.inputVatTotal, 31500);
+
+  const comparison = computeWeekOverWeekComparison(report, report, "weekly");
+  const csv = buildWeeklyReportCsv(report, comparison, "Fiseha Birhane");
+  assert.ok(csv.includes("Manual VAT Sales (+),1 VAT entries,11200.00"));
+  assert.ok(csv.includes("VAT Purchases (-),2 paid VAT purchases,-112000.00"));
+
+  // Period detection & activity tracking for VAT-only week
+  const vatOnlyReport = computeWeeklyReport({
+    weekStart,
+    weekEnd,
+    productions: [],
+    sales: [],
+    payments: [],
+    expenses: [],
+    materialPurchases: [],
+    labourPayments: [],
+    pumicePurchases: [],
+    manualVatSales,
+    vatPurchases: [],
+    hcbTypes,
+    machines,
+  });
+  assert.equal(hasWeeklyReportActivity(vatOnlyReport), true);
+
+  const periods = collectAvailablePeriods("weekly", {
+    productions: [],
+    sales: [],
+    expenses: [],
+    materialPurchases: [],
+    labourPayments: [],
+    pumicePurchases: [],
+    manualVatSales,
+    vatPurchases,
+    referenceDate: new Date("2026-12-06T12:00:00Z"),
+  });
+  assert.ok(periods.some((p) => p.start === "2026-11-22"));
+});
+
+test("computeWeeklyReport counts VAT purchases marked as expense exactly once without double counting", () => {
+  const weekStart = "2026-11-22";
+  const weekEnd = "2026-11-28";
+
+  const expenses: ExpenseRecord[] = [
+    {
+      id: "exp-pur-1",
+      date: "2026-11-24",
+      expense_type: "Machine Maintenance",
+      title: "Hydraulic Pump Service",
+      price: 11200,
+      paid_to: "Addis Hydraulics",
+      payment_method: "Cash",
+      receipt_no: "VP-EXP-001",
+      linked_vat_purchase_id: "vp-exp-1",
+      created_at: "2026-11-24T10:00:00Z",
+    },
+  ];
+
+  const vatPurchases: VatPurchaseRecord[] = [
+    {
+      id: "vp-exp-1",
+      date: "2026-11-24",
+      supplier_name: "Addis Hydraulics",
+      invoice_no: "VP-EXP-001",
+      material_or_service: "Pump Overhaul",
+      before_vat_amount: 10000,
+      vat_amount: 1500,
+      with_wht: true,
+      wht_amount: 300,
+      total_amount: 11500,
+      payment_method: "Cash",
+      payment_status: "Paid",
+      is_expense: true,
+      expense_type: "Machine Maintenance",
+      expense_description: "Hydraulic Pump Service",
+      linked_purchase_expense_id: "exp-pur-1",
+      created_at: "2026-11-24T10:00:00Z",
+    },
+  ];
+
+  const report = computeWeeklyReport({
+    weekStart,
+    weekEnd,
+    productions: [],
+    sales: [],
+    payments: [],
+    expenses,
+    materialPurchases: [],
+    labourPayments: [],
+    pumicePurchases: [],
+    vatPurchases,
+    hcbTypes,
+    machines,
+  });
+
+  assert.equal(report.profitLoss.expenseCost, 11200);
+  assert.equal(report.profitLoss.vatPurchaseCost, 0);
+  assert.equal(report.profitLoss.totalCosts, 11200);
+  assert.equal(report.vatPurchases.paidCount, 1);
+  assert.equal(report.vatPurchases.paidOutAmount, 11200);
+  assert.equal(report.vatPurchases.inputVatTotal, 1500);
+});
+
+
 

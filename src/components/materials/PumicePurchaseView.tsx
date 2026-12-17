@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useData } from "../../context/DataContext";
-import type { PumicePurchase, SupplierPayment } from "../../types";
+import type { PumicePurchase, SupplierPayment, PaymentMethod } from "../../types";
 import { PageHeader } from "../common/PageHeader";
 import { Button } from "../common/Button";
 import { Badge } from "../common/Badge";
@@ -9,10 +9,13 @@ import { ConfirmDialog } from "../common/ConfirmDialog";
 import { EmptyState } from "../common/EmptyState";
 import { Pagination } from "../common/Pagination";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
+import { getDefaultBankPaymentMethod } from "../../lib/bankAccounts";
 import {
   formatCurrency,
   formatNumber,
   formatDateWithDay,
+  formatShortDateWithDay,
   formatTime,
   formatGregorianDateWithDay,
   todayISO,
@@ -39,6 +42,7 @@ import {
   computePumicePurchasePriceChanges,
   getPumicePurchaseLivePriceComparison,
 } from "../../lib/priceChange";
+import { groupSupplierPayments } from "../../lib/supplierPaymentGrouping";
 
 const PUMICE_LAST_INPUT_KEY = "fiseha_pumice_last_input_v1";
 const PUMICE_VENDORS_KEY = "fiseha_pumice_saved_vendors_v1";
@@ -151,6 +155,7 @@ export function PumicePurchaseView() {
     payPumicePurchase,
     payPumiceVendorBalance,
     deletePumicePurchase,
+    deletePumicePurchasesBulk,
   } = useData();
 
   const {
@@ -178,6 +183,8 @@ export function PumicePurchaseView() {
     savedPresetId?: string;
   } | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [paymentFilter, setPaymentFilter] = useState<string>("all");
   const [machineFilter, setMachineFilter] = useState<string>("all");
@@ -192,11 +199,11 @@ export function PumicePurchaseView() {
   const [ledgerVendorName, setLedgerVendorName] = useState<string | null>(null);
   const [ledgerFilter, setLedgerFilter] = useState<"unpaid" | "all">("unpaid");
 
-  // Pay Single Purchase or Full Vendor Balance Modal State (Bank Transfer Only)
+  // Pay Single Purchase or Full Vendor Balance Modal State
   const [payingPurchase, setPayingPurchase] = useState<PumicePurchase | null>(null);
   const [payingVendor, setPayingVendor] = useState<PumiceVendorSummary | null>(null);
   const [payAmountInput, setPayAmountInput] = useState<number | "">("");
-  const [payMethodInput, setPayMethodInput] = useState<"Transfer">("Transfer");
+  const [payMethodInput, setPayMethodInput] = useState<PaymentMethod | "">("");
   const [payRefInput, setPayRefInput] = useState<string>("");
 
   // Isolate printable modal during window.print()
@@ -227,7 +234,7 @@ export function PumicePurchaseView() {
     entries: PumiceEntryRow[];
     payment_status: "Paid" | "Partial" | "Credit" | "";
     paid_amount: number | "";
-    payment_method: "Transfer";
+    payment_method: PaymentMethod | "";
     reference_no: string;
     notes: string;
   }>(() =>
@@ -246,7 +253,7 @@ export function PumicePurchaseView() {
       ],
       payment_status: "",
       paid_amount: "",
-      payment_method: "Transfer",
+      payment_method: getDefaultBankPaymentMethod(company),
       reference_no: "",
       notes: "",
     }
@@ -549,11 +556,19 @@ export function PumicePurchaseView() {
       (sp) => sp.created_at
     );
 
+    const groupedPayments = sortByDateOrder(
+      groupSupplierPayments(recordedPayments, [], purchases),
+      (g) => g.date,
+      "desc",
+      (g) => g.createdAt
+    );
+
     return {
       summary,
       purchases,
       unpaidPurchases,
       recordedPayments,
+      groupedPayments,
     };
   }, [ledgerVendorName, vendorList, pumicePurchases, supplierPayments, getPurchasePaymentInfo]);
 
@@ -653,7 +668,7 @@ export function PumicePurchaseView() {
         ],
         payment_status: "",
         paid_amount: "",
-        payment_method: "Transfer",
+        payment_method: getDefaultBankPaymentMethod(company),
         reference_no: "",
         notes: "",
       });
@@ -674,7 +689,7 @@ export function PumicePurchaseView() {
         ],
         payment_status: "",
         paid_amount: "",
-        payment_method: "Transfer",
+        payment_method: getDefaultBankPaymentMethod(company),
         reference_no: "",
         notes: "",
       });
@@ -695,7 +710,7 @@ export function PumicePurchaseView() {
         ],
         payment_status: "",
         paid_amount: "",
-        payment_method: "Transfer",
+        payment_method: getDefaultBankPaymentMethod(company),
         reference_no: "",
         notes: "",
       });
@@ -724,7 +739,7 @@ export function PumicePurchaseView() {
       ],
       payment_status: "",
       paid_amount: "",
-      payment_method: "Transfer",
+      payment_method: getDefaultBankPaymentMethod(company),
       reference_no: "",
       notes: "",
     });
@@ -754,7 +769,7 @@ export function PumicePurchaseView() {
       ],
       payment_status: payInfo.status,
       paid_amount: payInfo.status === "Partial" ? payInfo.paid : "",
-      payment_method: "Transfer",
+      payment_method: p.payment_method || getDefaultBankPaymentMethod(company),
       reference_no: p.reference_no || "",
       notes: p.notes || "",
     });
@@ -779,7 +794,7 @@ export function PumicePurchaseView() {
       ],
       payment_status: "",
       paid_amount: "",
-      payment_method: "Transfer",
+      payment_method: getDefaultBankPaymentMethod(company),
       reference_no: "",
       notes: "",
     });
@@ -1029,6 +1044,10 @@ export function PumicePurchaseView() {
       setFormError("Please select a Payment Status.");
       return;
     }
+    if (formData.payment_status !== "Credit" && !formData.payment_method) {
+      setFormError("Please select a Payment Method.");
+      return;
+    }
 
     for (let i = 0; i < formData.entries.length; i++) {
       const entry = formData.entries[i];
@@ -1082,7 +1101,7 @@ export function PumicePurchaseView() {
         total_price: total,
         payment_status: resolvedPaymentStatus,
         paid_amount: livePaidAmount,
-        payment_method: "Transfer",
+        payment_method: (formData.payment_method || getDefaultBankPaymentMethod(company)) as PaymentMethod,
         reference_no: formData.reference_no.trim() || undefined,
         notes: formData.notes || "",
       });
@@ -1139,7 +1158,7 @@ export function PumicePurchaseView() {
         total_price: lineTotal,
         payment_status: lineStatus,
         paid_amount: linePaid,
-        payment_method: "Transfer" as const,
+        payment_method: (formData.payment_method || getDefaultBankPaymentMethod(company)) as PaymentMethod,
         reference_no: formData.reference_no.trim() || undefined,
         notes: formData.notes || "",
       };
@@ -1182,7 +1201,7 @@ export function PumicePurchaseView() {
     setPayingVendor(null);
     setPayingPurchase(p);
     setPayAmountInput("");
-    setPayMethodInput("Transfer");
+    setPayMethodInput(getDefaultBankPaymentMethod(company));
     setPayRefInput(p.truck_plate_number || "");
   };
 
@@ -1191,20 +1210,20 @@ export function PumicePurchaseView() {
     setPayingPurchase(null);
     setPayingVendor(v);
     setPayAmountInput("");
-    setPayMethodInput("Transfer");
+    setPayMethodInput(getDefaultBankPaymentMethod(company));
     setPayRefInput("");
   };
 
   const handlePaySubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const amt = Number(payAmountInput);
-    if (!amt || amt <= 0) return;
+    if (!amt || amt <= 0 || !payMethodInput) return;
 
     if (payingPurchase) {
       const ok = payPumicePurchase(
         payingPurchase.id,
         amt,
-        "Transfer",
+        payMethodInput,
         payRefInput.trim() || undefined
       );
       if (ok) setPayingPurchase(null);
@@ -1212,7 +1231,7 @@ export function PumicePurchaseView() {
       const ok = payPumiceVendorBalance(
         payingVendor.vendor_name,
         amt,
-        "Transfer",
+        payMethodInput,
         payRefInput.trim() || undefined
       );
       if (ok) setPayingVendor(null);
@@ -1340,13 +1359,41 @@ export function PumicePurchaseView() {
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 15;
+  const pageSize = 50;
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
   const paginated = useMemo(() => {
     const start = (safePage - 1) * pageSize;
     return filtered.slice(start, start + pageSize);
   }, [filtered, safePage]);
+
+  useEffect(() => {
+    const validIds = new Set(pumicePurchases.map((p) => p.id));
+    setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [pumicePurchases]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const visibleIds = useMemo(() => paginated.map((p) => p.id), [paginated]);
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedSet.has(id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      if (allVisibleSelected) {
+        const visibleSet = new Set(visibleIds);
+        return prev.filter((id) => !visibleSet.has(id));
+      }
+      const next = new Set(prev);
+      visibleIds.forEach((id) => next.add(id));
+      return Array.from(next);
+    });
+  };
 
   return (
     <div className="space-y-5">
@@ -1562,17 +1609,17 @@ export function PumicePurchaseView() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-xs sm:text-sm">
+              <table className="w-full text-xs">
                 <thead>
-                  <tr className="border-b border-border bg-slate-50 text-[10px] sm:text-xs uppercase text-muted-foreground font-semibold">
-                    <th className="px-3.5 py-2.5 text-left">Vendor / Owner</th>
-                    <th className="px-3.5 py-2.5 text-left">Driver(s) &amp; Plate(s)</th>
-                    <th className="px-3.5 py-2.5 text-left">Material Places</th>
-                    <th className="px-3.5 py-2.5 text-right">Deliveries Qty</th>
-                    <th className="px-3.5 py-2.5 text-right">Total Purchase</th>
-                    <th className="px-3.5 py-2.5 text-right">Paid</th>
-                    <th className="px-3.5 py-2.5 text-right">Balance Due</th>
-                    <th className="px-3.5 py-2.5 text-right">Actions</th>
+                  <tr className="border-b border-border bg-slate-50 text-[11px] uppercase text-muted-foreground font-semibold">
+                    <th className="px-2 py-2.5 text-left">Vendor / Owner</th>
+                    <th className="px-2 py-2.5 text-left">Driver(s) &amp; Plate(s)</th>
+                    <th className="px-2 py-2.5 text-left">Material Places</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Deliveries</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Total</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Paid</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Balance Due</th>
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
@@ -1587,7 +1634,7 @@ export function PumicePurchaseView() {
                     };
                     return (
                       <tr key={v.vendor_name} className="hover:bg-slate-50">
-                        <td className="px-3.5 py-3 font-black text-foreground whitespace-nowrap">
+                        <td className="px-2 py-2.5 font-black text-foreground max-w-[140px] whitespace-normal break-words leading-snug">
                           <button
                             type="button"
                             onClick={() => {
@@ -1599,52 +1646,52 @@ export function PumicePurchaseView() {
                           >
                             {v.vendor_name}
                           </button>
-                          <span className="ml-1.5 text-[10px] font-bold text-muted-foreground">
+                          <span className="ml-1 text-[10px] font-bold text-muted-foreground">
                             ({v.purchasesCount})
                           </span>
                         </td>
-                        <td className="px-3.5 py-3 text-xs text-muted-foreground">
+                        <td className="px-2 py-2.5 text-muted-foreground max-w-[150px] whitespace-normal break-words leading-snug">
                           <div>{v.drivers.length > 0 ? v.drivers.join(", ") : "—"}</div>
                           {v.plates.length > 0 && (
                             <div className="font-mono text-[10px] text-slate-700">{v.plates.join(", ")}</div>
                           )}
                         </td>
-                        <td className="px-3.5 py-3 text-xs text-muted-foreground">
+                        <td className="px-2 py-2.5 text-muted-foreground max-w-[130px] whitespace-normal break-words leading-snug">
                           {v.places.length > 0 ? v.places.join(", ") : "—"}
                         </td>
-                        <td className="px-3.5 py-3 text-right font-bold text-blue-700 tabular-nums whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right font-bold text-blue-700 tabular-nums whitespace-nowrap">
                           {formatVendorQty(v)}
                         </td>
-                        <td className="px-3.5 py-3 text-right font-bold text-foreground tabular-nums whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right font-bold text-foreground tabular-nums whitespace-nowrap">
                           {formatCurrency(v.totalAmount)}
                         </td>
-                        <td className="px-3.5 py-3 text-right font-bold text-emerald-600 tabular-nums whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right font-bold text-emerald-600 tabular-nums whitespace-nowrap">
                           {formatCurrency(v.paidAmount)}
                         </td>
-                        <td className="px-3.5 py-3 text-right tabular-nums whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right tabular-nums whitespace-nowrap">
                           {v.balance > 0 ? (
-                            <span className="inline-flex items-center rounded bg-rose-100 text-rose-700 px-2.5 py-0.5 text-xs font-black">
+                            <span className="inline-flex items-center rounded bg-rose-100 text-rose-700 px-2 py-0.5 text-[11px] font-black">
                               {formatCurrency(v.balance)}
                             </span>
                           ) : (
-                            <span className="inline-flex items-center rounded bg-emerald-100 text-emerald-700 px-2.5 py-0.5 text-[11px] font-bold">
-                              0 Br (Paid)
+                            <span className="inline-flex items-center rounded bg-emerald-100 text-emerald-700 px-2 py-0.5 text-[10px] font-bold">
+                              Paid
                             </span>
                           )}
                         </td>
-                        <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
+                        <td className="px-2 py-2.5 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1">
                             <button
                               type="button"
                               onClick={() => handleOpenAdd(presetToUse)}
-                              className="px-2.5 py-1 rounded bg-slate-900 hover:bg-black text-white text-[11px] font-bold cursor-pointer"
+                              className="px-2 py-0.5 rounded bg-slate-900 hover:bg-black text-white text-[10px] font-bold cursor-pointer"
                             >
-                              + Purchase
+                              + Buy
                             </button>
                             <button
                               type="button"
                               onClick={() => handleOpenEditVendorModal(v)}
-                              className="px-2.5 py-1 rounded border border-border bg-white hover:bg-slate-100 text-foreground text-[11px] font-bold cursor-pointer"
+                              className="px-2 py-0.5 rounded border border-border bg-white hover:bg-slate-100 text-foreground text-[10px] font-bold cursor-pointer"
                             >
                               Edit
                             </button>
@@ -1652,25 +1699,25 @@ export function PumicePurchaseView() {
                               <button
                                 type="button"
                                 onClick={() => setLedgerVendorName(v.vendor_name)}
-                                className="px-2.5 py-1 rounded border border-border bg-white hover:bg-slate-100 text-foreground text-[11px] font-bold cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-border bg-white hover:bg-slate-100 text-foreground text-[10px] font-bold cursor-pointer"
                               >
-                                Ledger / Statement
+                                Ledger
                               </button>
                             )}
                             {v.balance > 0 && (
                               <button
                                 type="button"
                                 onClick={() => handleOpenPayVendor(v)}
-                                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
                               >
-                                Pay Balance
+                                Pay
                               </button>
                             )}
                             {v.purchasesCount === 0 && v.savedPreset && (
                               <button
                                 type="button"
                                 onClick={() => handleDeleteSavedVendor(v.savedPreset!.id)}
-                                className="px-2 py-1 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[11px] font-bold cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[10px] font-bold cursor-pointer"
                               >
                                 Remove
                               </button>
@@ -1823,6 +1870,32 @@ export function PumicePurchaseView() {
             </span>
           </div>
 
+          {/* Bulk Selection Sticky Bar */}
+          {selectedIds.length > 0 && (
+            <div className="sticky top-2 z-20 rounded border border-slate-900 bg-slate-900 px-3.5 py-2.5 text-white flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-black">
+                  {selectedIds.length} pumice {selectedIds.length === 1 ? "delivery" : "deliveries"} selected
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="rounded border border-white/30 px-2 py-0.5 text-[11px] font-bold hover:bg-white/10 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setBulkDeleteOpen(true)}
+                className="bg-rose-600 text-white hover:bg-rose-700"
+              >
+                Bulk Delete Selected ({selectedIds.length})
+              </Button>
+            </div>
+          )}
+
           {/* Pumice Purchases List */}
           {filtered.length === 0 ? (
             <EmptyState
@@ -1837,21 +1910,28 @@ export function PumicePurchaseView() {
           ) : (
             <div className="fiseha-card overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-sm">
+                <table className="w-full text-xs">
                   <thead>
-                    <tr className="border-b border-border bg-slate-50 text-xs uppercase text-muted-foreground font-semibold">
-                      <th className="px-3.5 py-2.5 text-left">Date</th>
-                      <th className="px-3.5 py-2.5 text-left">Machine</th>
-                      <th className="px-3.5 py-2.5 text-left">Place of Material</th>
-                      <th className="px-3.5 py-2.5 text-left">Owner Name</th>
-                      <th className="px-3.5 py-2.5 text-left">Supplier / Driver</th>
-                      <th className="px-3.5 py-2.5 text-left font-mono">Truck Plate #</th>
-                      <th className="px-3.5 py-2.5 text-right">Quantity</th>
-                      <th className="px-3.5 py-2.5 text-right">Unit Price</th>
-                      <th className="px-3.5 py-2.5 text-right font-bold text-foreground">Total Cost</th>
-                      <th className="px-3.5 py-2.5 text-center">Payment</th>
-                      <th className="px-3.5 py-2.5 text-right">Paid / Due</th>
-                      <th className="px-3.5 py-2.5 text-right">Actions</th>
+                    <tr className="border-b border-border bg-slate-50 text-[11px] uppercase text-muted-foreground font-semibold">
+                      <th className="w-8 px-1.5 py-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAllVisible}
+                          aria-label="Select all pumice purchases on page"
+                          className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                        />
+                      </th>
+                      <th className="w-px whitespace-nowrap px-2 py-2.5 text-left">Date</th>
+                      <th className="w-px whitespace-nowrap px-1.5 py-2.5 text-left">Mach</th>
+                      <th className="px-2 py-2.5 text-left">Place</th>
+                      <th className="px-2 py-2.5 text-left">Owner Name</th>
+                      <th className="px-2 py-2.5 text-left">Driver &amp; Plate</th>
+                      <th className="px-2 py-2.5 text-right whitespace-nowrap">Qty</th>
+                      <th className="px-2 py-2.5 text-right whitespace-nowrap">Unit Price</th>
+                      <th className="px-2 py-2.5 text-right whitespace-nowrap font-bold text-foreground">Total Cost</th>
+                      <th className="px-2 py-2.5 text-right whitespace-nowrap">Payment / Paid &amp; Due</th>
+                      <th className="px-2 py-2.5 text-right whitespace-nowrap">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/60">
@@ -1859,25 +1939,40 @@ export function PumicePurchaseView() {
                       const payInfo = getPurchasePaymentInfo(p);
                       const vName = getVendorName(p);
                       const mCode = getMachineCode(p.machine_id);
+                      const isSelected = selectedSet.has(p.id);
                       return (
-                        <tr key={p.id} className="hover:bg-slate-50">
-                          <td className="px-3.5 py-3 whitespace-nowrap text-xs text-muted-foreground">
-                            <div>{formatDateWithDay(p.date)}</div>
+                        <tr key={p.id} className={isSelected ? "bg-amber-50/70" : "hover:bg-slate-50"}>
+                          <td className="px-1.5 py-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectOne(p.id)}
+                              aria-label={`Select pumice delivery ${vName} ${p.date}`}
+                              className="h-4 w-4 rounded border-slate-300 cursor-pointer"
+                            />
+                          </td>
+                          <td
+                            className="w-px whitespace-nowrap px-2 py-2 text-muted-foreground"
+                            title={formatDateWithDay(p.date)}
+                          >
+                            <div className="font-medium text-foreground">
+                              {formatShortDateWithDay(p.date)}
+                            </div>
                             {formatTime(p.created_at) && (
                               <span className="block text-[10px] font-mono text-muted-foreground/80">
                                 {formatTime(p.created_at)}
                               </span>
                             )}
                           </td>
-                          <td className="px-3.5 py-3 whitespace-nowrap text-xs">
-                            <span className="inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold bg-slate-100 border border-slate-300 text-slate-800">
+                          <td className="w-px whitespace-nowrap px-1.5 py-2">
+                            <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold bg-slate-100 border border-slate-300 text-slate-800">
                               {mCode}
                             </span>
                           </td>
-                          <td className="px-3.5 py-3 font-semibold text-foreground">
+                          <td className="px-2 py-2 font-semibold text-foreground max-w-[110px] whitespace-normal break-words leading-snug">
                             {p.material_place || "—"}
                           </td>
-                          <td className="px-3.5 py-3 font-semibold text-foreground">
+                          <td className="px-2 py-2 font-semibold text-foreground max-w-[115px] whitespace-normal break-words leading-snug">
                             <button
                               type="button"
                               onClick={() => setLedgerVendorName(vName)}
@@ -1886,24 +1981,26 @@ export function PumicePurchaseView() {
                               {p.owner_name || "—"}
                             </button>
                           </td>
-                          <td className="px-3.5 py-3 font-medium text-foreground">
-                            {p.supplier_driver_name}
+                          <td className="px-2 py-2 max-w-[125px] whitespace-normal break-words leading-snug">
+                            <div className="font-medium text-foreground">{p.supplier_driver_name}</div>
+                            {p.truck_plate_number && (
+                              <div className="font-mono text-[10px] font-bold text-slate-600 uppercase">
+                                {p.truck_plate_number}
+                              </div>
+                            )}
                           </td>
-                          <td className="px-3.5 py-3 font-mono font-bold text-foreground uppercase">
-                            {p.truck_plate_number || "—"}
-                          </td>
-                          <td className="px-3.5 py-3 text-right tabular-nums font-bold">
+                          <td className="px-2 py-2 text-right whitespace-nowrap tabular-nums font-bold">
                             {formatNumber(p.quantity_trucks)}{" "}
                             {Number(p.quantity_trucks) === 1 ? "Trip" : "Trips"}
                           </td>
-                          <td className="px-3.5 py-3 text-right tabular-nums text-muted-foreground">
+                          <td className="px-2 py-2 text-right whitespace-nowrap tabular-nums text-muted-foreground">
                             <div>{formatCurrency(p.unit_price)}</div>
                             {priceChangeMap[p.id] && (
                               <span
                                 title={`Previous trip price from ${vName} (${formatDateWithDay(
                                   priceChangeMap[p.id].previousDate
                                 )}): ${formatCurrency(priceChangeMap[p.id].previousRawPrice)} / Trip`}
-                                className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums border ${
+                                className={`inline-flex items-center gap-0.5 mt-0.5 rounded px-1 py-0.2 text-[10px] font-bold tabular-nums border ${
                                   priceChangeMap[p.id].direction === "up"
                                     ? "bg-rose-50 text-rose-700 border-rose-200"
                                     : "bg-emerald-50 text-emerald-700 border-emerald-200"
@@ -1917,53 +2014,53 @@ export function PumicePurchaseView() {
                               </span>
                             )}
                           </td>
-                          <td className="px-3.5 py-3 text-right tabular-nums font-black text-foreground">
+                          <td className="px-2 py-2 text-right whitespace-nowrap tabular-nums font-black text-foreground">
                             {formatCurrency(p.total_price)}
                           </td>
-                          <td className="px-3.5 py-3 text-center">
-                            <Badge
-                              tone={
-                                payInfo.status === "Paid"
-                                  ? "success"
-                                  : payInfo.status === "Partial"
-                                  ? "warning"
-                                  : "danger"
-                              }
-                            >
-                              {payInfo.status}
-                            </Badge>
-                          </td>
-                          <td className="px-3.5 py-3 text-right whitespace-nowrap tabular-nums text-xs">
-                            <div className="font-bold text-emerald-600">
-                              Paid: {formatCurrency(payInfo.paid)}
+                          <td className="px-2 py-2 text-right whitespace-nowrap tabular-nums">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Badge
+                                tone={
+                                  payInfo.status === "Paid"
+                                    ? "success"
+                                    : payInfo.status === "Partial"
+                                    ? "warning"
+                                    : "danger"
+                                }
+                              >
+                                {payInfo.status}
+                              </Badge>
+                              <span className="font-bold text-emerald-600">
+                                {formatCurrency(payInfo.paid)}
+                              </span>
                             </div>
                             {payInfo.balance > 0 && (
-                              <div className="font-bold text-rose-600">
+                              <div className="font-bold text-rose-600 text-[11px] mt-0.5">
                                 Due: {formatCurrency(payInfo.balance)}
                               </div>
                             )}
                           </td>
-                          <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                          <td className="px-2 py-2 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1">
                               <button
                                 type="button"
                                 onClick={() => handleOpenAddForVendor(p)}
                                 title={`Add another purchase for ${vName}`}
-                                className="px-2 py-1 rounded bg-slate-900 hover:bg-black text-white text-xs font-black cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-black text-white text-[10px] font-black cursor-pointer"
                               >
                                 +
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleOpenEdit(p)}
-                                className="px-2 py-1 rounded border border-border text-xs font-bold text-foreground hover:bg-slate-100 cursor-pointer"
+                                className="px-1.5 py-0.5 rounded border border-border text-[10px] font-bold text-foreground hover:bg-slate-100 cursor-pointer"
                               >
                                 Edit
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setLedgerVendorName(vName)}
-                                className="px-2 py-1 rounded border border-border text-xs font-bold text-foreground hover:bg-slate-100 cursor-pointer"
+                                className="px-1.5 py-0.5 rounded border border-border text-[10px] font-bold text-foreground hover:bg-slate-100 cursor-pointer"
                               >
                                 Ledger
                               </button>
@@ -1971,7 +2068,7 @@ export function PumicePurchaseView() {
                                 <button
                                   type="button"
                                   onClick={() => handleOpenPayPurchase(p)}
-                                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                                  className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
                                 >
                                   Pay
                                 </button>
@@ -1979,7 +2076,7 @@ export function PumicePurchaseView() {
                               <button
                                 type="button"
                                 onClick={() => setDeleteId(p.id)}
-                                className="px-2 py-1 rounded border border-rose-300 text-xs font-bold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                                className="px-1.5 py-0.5 rounded border border-rose-300 text-[10px] font-bold text-rose-700 hover:bg-rose-50 cursor-pointer"
                               >
                                 Delete
                               </button>
@@ -2259,9 +2356,9 @@ export function PumicePurchaseView() {
                 {ledgerFilter === "all" && (
                   <div className="no-print print:hidden">
                     <h4 className="text-xs font-black text-foreground mb-2">
-                      2. Payment History &amp; Installment Receipts ({activeLedgerVendor.recordedPayments.length})
+                      2. Payment History &amp; Installment Receipts ({activeLedgerVendor.groupedPayments.length})
                     </h4>
-                    {activeLedgerVendor.recordedPayments.length === 0 ? (
+                    {activeLedgerVendor.groupedPayments.length === 0 ? (
                       <p className="text-xs text-muted-foreground p-3 border border-border rounded">
                         No payment receipts logged yet for this vendor.
                       </p>
@@ -2278,21 +2375,25 @@ export function PumicePurchaseView() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-border/60">
-                            {activeLedgerVendor.recordedPayments.map((sp) => (
-                              <tr key={sp.id}>
+                            {activeLedgerVendor.groupedPayments.map((grp) => (
+                              <tr key={grp.groupId}>
                                 <td className="p-2 whitespace-nowrap">
-                                  {formatDateWithDay(sp.date)}
-                                  {formatTime(sp.created_at) && (
+                                  {formatDateWithDay(grp.date)}
+                                  {formatTime(grp.createdAt) && (
                                     <span className="block text-[10px] font-mono text-slate-500">
-                                      {formatTime(sp.created_at)}
+                                      {formatTime(grp.createdAt)}
                                     </span>
                                   )}
                                 </td>
-                                <td className="p-2 font-bold">{sp.method}</td>
-                                <td className="p-2 font-mono uppercase">{sp.reference_no || "—"}</td>
-                                <td className="p-2 text-muted-foreground">{sp.notes || "—"}</td>
+                                <td className="p-2 font-bold">{grp.method}</td>
+                                <td className="p-2 font-mono uppercase">{grp.reference || "—"}</td>
+                                <td className="p-2 text-muted-foreground">
+                                  {grp.isBulk
+                                    ? `Combined payment (${grp.purchaseIds.length || grp.payments.length} deliveries)${grp.notes ? ` · ${grp.notes}` : ""}`
+                                    : grp.notes || "—"}
+                                </td>
                                 <td className="p-2 text-right font-black text-emerald-600 tabular-nums">
-                                  {formatCurrency(sp.amount)}
+                                  {formatCurrency(grp.totalAmount)}
                                 </td>
                               </tr>
                             ))}
@@ -2717,8 +2818,8 @@ export function PumicePurchaseView() {
                   className="fiseha-input font-bold"
                 >
                   <option value="">-- Select Payment Status --</option>
-                  <option value="Paid">Paid in Full (Bank Transfer)</option>
-                  <option value="Partial">Partial Payment (Bank Transfer)</option>
+                  <option value="Paid">Paid in Full</option>
+                  <option value="Partial">Partial Payment</option>
                   <option value="Credit">Credit / Unpaid</option>
                 </select>
               </div>
@@ -2755,15 +2856,27 @@ export function PumicePurchaseView() {
               )}
 
               {formData.payment_status !== "Credit" && (
-                <div>
-                  <label className="fiseha-label">Reference / Bank Slip # (Optional)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. TRF-1042 or Receipt #"
-                    value={formData.reference_no}
-                    onChange={(e) => setFormData({ ...formData, reference_no: e.target.value })}
-                    className="fiseha-input font-mono text-xs"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="fiseha-label">Payment Method *</label>
+                    <PaymentMethodSelect
+                      required
+                      value={formData.payment_method}
+                      paymentAmount={!editingPurchaseId ? livePaidAmount : undefined}
+                      onChange={(method) => setFormData({ ...formData, payment_method: method })}
+                      className="fiseha-input font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="fiseha-label">Reference / Bank Slip # (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. TRF-1042 or Receipt #"
+                      value={formData.reference_no}
+                      onChange={(e) => setFormData({ ...formData, reference_no: e.target.value })}
+                      className="fiseha-input font-mono text-xs"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -2968,15 +3081,27 @@ export function PumicePurchaseView() {
                 />
               </div>
 
-              <div>
-                <label className="fiseha-label">Reference / Bank Slip # (Optional)</label>
-                <input
-                  type="text"
-                  placeholder="TRF-... or Plate #"
-                  value={payRefInput}
-                  onChange={(e) => setPayRefInput(e.target.value)}
-                  className="fiseha-input font-mono text-xs"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="fiseha-label">Payment Method *</label>
+                  <PaymentMethodSelect
+                    required
+                    value={payMethodInput}
+                    paymentAmount={Number(payAmountInput) || 0}
+                    onChange={(method) => setPayMethodInput(method)}
+                    className="fiseha-input font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="fiseha-label">Reference / Bank Slip # (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="TRF-... or Plate #"
+                    value={payRefInput}
+                    onChange={(e) => setPayRefInput(e.target.value)}
+                    className="fiseha-input font-mono text-xs"
+                  />
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-border">
@@ -3008,6 +3133,24 @@ export function PumicePurchaseView() {
           if (deleteId) {
             deletePumicePurchase(deleteId);
             setDeleteId(null);
+          }
+        }}
+      />
+
+      {/* Bulk Delete Confirmation */}
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => !open && setBulkDeleteOpen(false)}
+        title={`Delete ${selectedIds.length} Selected Pumice Purchases?`}
+        description="Deleting selected pumice deliveries will also reverse linked supplier payment records. This action cannot be undone."
+        confirmLabel={`Delete ${selectedIds.length} Records`}
+        onConfirm={() => {
+          if (selectedIds.length > 0) {
+            const ok = deletePumicePurchasesBulk(selectedIds);
+            if (ok) {
+              setSelectedIds([]);
+              setBulkDeleteOpen(false);
+            }
           }
         }}
       />

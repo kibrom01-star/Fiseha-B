@@ -8,7 +8,8 @@ import { Pagination } from "../common/Pagination";
 import { EthiopianDateInput } from "../common/EthiopianDateInput";
 import { EXPENSE_TYPES } from "../../lib/constants";
 import { formatCurrency, formatDate, todayISO, canonicalizeEntityName } from "../../lib/format";
-import type { ExpenseRecord } from "../../types";
+import type { ExpenseRecord, PaymentMethod } from "../../types";
+import { PaymentMethodSelect } from "../common/PaymentMethodSelect";
 import { useShortcutNew } from "../../lib/shortcuts";
 import {
   clearDraft,
@@ -19,9 +20,10 @@ import {
 import { compareByDate, type DateSortOrder } from "../../lib/dateSort";
 
 export function ExpensesView() {
-  const { expenses, addExpense, deleteExpense } = useData();
+  const { expenses, addExpense, updateExpense, deleteExpense } = useData();
   const initialDraft = useMemo(() => loadDraft<any>("expense_form"), []);
   const [modalOpen, setModalOpen] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
+  const [editingId, setEditingId] = useState<string | null>(() => initialDraft?.data?.editingId ?? null);
   const [draftRecovered, setDraftRecovered] = useState<boolean>(() => Boolean(initialDraft?.isOpen));
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -34,7 +36,7 @@ export function ExpensesView() {
     title: string;
     price: number;
     paid_to: string;
-    payment_method: "Cash" | "Transfer" | "";
+    payment_method: PaymentMethod | "";
     receipt_no: string;
     notes: string;
   }>(
@@ -56,6 +58,7 @@ export function ExpensesView() {
       if (!modalOpen) {
         const d = loadDraft<any>("expense_form");
         if (d?.isOpen && d.data?.formData) {
+          setEditingId(d.data.editingId ?? null);
           setFormData(d.data.formData);
           setDraftRecovered(true);
           setModalOpen(true);
@@ -70,21 +73,23 @@ export function ExpensesView() {
     if (!modalOpen) return;
     saveDraft(
       "expense_form",
-      { formData },
+      { editingId, formData },
       {
         isOpen: true,
         summary: formData.title.trim() || formData.paid_to.trim() || "Draft",
       }
     );
-  }, [modalOpen, formData]);
+  }, [modalOpen, editingId, formData]);
 
   const closeExpenseModal = () => {
     setModalOpen(false);
+    setEditingId(null);
     setDraftRecovered(false);
     clearDraft("expense_form");
   };
 
   const handleOpenAdd = () => {
+    setEditingId(null);
     setFormData({
       date: todayISO(),
       expense_type: "",
@@ -99,28 +104,53 @@ export function ExpensesView() {
     setModalOpen(true);
   };
 
+  const handleOpenEdit = (expense: ExpenseRecord) => {
+    setEditingId(expense.id);
+    setFormData({
+      date: expense.date || todayISO(),
+      expense_type: expense.expense_type || "",
+      title: expense.title || "",
+      price: expense.price,
+      paid_to: expense.paid_to || "",
+      payment_method: expense.payment_method || "",
+      receipt_no: expense.receipt_no || "",
+      notes: expense.notes || "",
+    });
+    setDraftRecovered(false);
+    setModalOpen(true);
+  };
+
   useShortcutNew(handleOpenAdd);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.expense_type || !formData.payment_method) return;
-    const canonicalPayee = canonicalizeEntityName(
-      formData.paid_to,
-      expenses.map((ex) => ex.paid_to)
-    );
-    if (!canonicalPayee || Number(formData.price) <= 0) return;
+    const priceVal = Number(formData.price) || 0;
+    if (priceVal <= 0) return;
 
-    addExpense({
+    const rawPayee = (formData.paid_to || "").trim();
+    const canonicalPayee = rawPayee
+      ? canonicalizeEntityName(
+          rawPayee,
+          expenses.map((ex) => ex.paid_to)
+        )
+      : formData.expense_type;
+
+    const payload = {
       date: formData.date,
       expense_type: formData.expense_type,
-      title: formData.title || formData.expense_type,
-      price: Number(formData.price),
+      title: formData.title.trim() || formData.expense_type,
+      price: priceVal,
       paid_to: canonicalPayee,
       payment_method: formData.payment_method,
       receipt_no: formData.receipt_no,
       notes: formData.notes,
-    });
-    closeExpenseModal();
+    };
+
+    const ok = editingId ? updateExpense(editingId, payload) : addExpense(payload);
+    if (ok) {
+      closeExpenseModal();
+    }
   };
 
   const filtered = useMemo(() => {
@@ -145,7 +175,7 @@ export function ExpensesView() {
 
   // Pagination for high-performance rendering on lower-spec PCs
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 25;
+  const pageSize = 50;
 
   React.useEffect(() => {
     setCurrentPage(1);
@@ -161,7 +191,6 @@ export function ExpensesView() {
     <div className="space-y-5">
       <PageHeader
         title="Operating Expenses (OPEX)"
-        subtitle="Track site utilities, diesel fuel, hydraulic maintenance, transport, and administrative overheads"
         actions={
           <Button onClick={handleOpenAdd}>
             + Record Expense
@@ -247,18 +276,33 @@ export function ExpensesView() {
                       <td className="px-3 py-3 text-xs text-muted-foreground whitespace-nowrap">
                         <span className="font-semibold text-foreground">{e.payment_method}</span>
                         {e.receipt_no && <span className="block text-[10px] font-mono">{e.receipt_no}</span>}
+                        {e.linked_vat_purchase_id && (
+                          <span className="block text-[10px] font-semibold text-amber-700">
+                            From VAT Purchase
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-3 text-right tabular-nums font-black text-foreground">
                         {formatCurrency(e.price)}
                       </td>
                       <td className="px-3 py-3 text-xs text-muted-foreground">{e.notes || "-"}</td>
-                      <td className="px-3 py-3 text-right">
-                        <button
-                          onClick={() => setDeleteId(e.id)}
-                          className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
-                        >
-                          Delete
-                        </button>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(e)}
+                            className="px-2 py-0.5 rounded border border-border text-foreground hover:bg-slate-100 dark:hover:bg-white/10 text-xs font-bold cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteId(e.id)}
+                            className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -295,16 +339,29 @@ export function ExpensesView() {
                       {e.expense_type}
                     </span>
                     <p className="font-bold text-foreground mt-1">{e.title || e.paid_to}</p>
-                    <p className="text-xs text-muted-foreground">{formatDate(e.date)} • {e.paid_to} • {e.payment_method}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {formatDate(e.date)} • {e.paid_to} • {e.payment_method}
+                      {e.linked_vat_purchase_id ? " • From VAT Purchase" : ""}
+                    </p>
                   </div>
                   <div className="text-right">
                     <p className="text-base font-black text-foreground tabular-nums">{formatCurrency(e.price)}</p>
-                    <button
-                      onClick={() => setDeleteId(e.id)}
-                      className="mt-1 px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold inline-block cursor-pointer"
-                    >
-                      Delete
-                    </button>
+                    <div className="mt-1 inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEdit(e)}
+                        className="px-2 py-0.5 rounded border border-border text-foreground hover:bg-slate-100 dark:hover:bg-white/10 text-xs font-bold cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteId(e.id)}
+                        className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
                 </div>
                 {e.notes && <p className="text-xs text-muted-foreground italic pt-1 border-t border-white/20 dark:border-white/10">{e.notes}</p>}
@@ -328,7 +385,7 @@ export function ExpensesView() {
             <div className="flex items-center justify-between pb-3 border-b border-slate-300">
               <div className="flex items-center gap-2">
                 <h3 className="text-lg font-black text-foreground">
-                  Record Factory Expense
+                  {editingId ? "Edit Factory Expense" : "Record Factory Expense"}
                 </h3>
                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-800 text-[10px] font-bold">
                   {draftRecovered ? "Draft Restored" : "Auto-Saved"}
@@ -368,10 +425,9 @@ export function ExpensesView() {
               </div>
 
               <div>
-                <label className="fiseha-label">Expense Title / Item</label>
+                <label className="fiseha-label">Expense Title / Item (Optional)</label>
                 <input
                   type="text"
-                  required
                   placeholder="e.g. 50L Diesel fuel for standby generator"
                   value={formData.title}
                   onChange={(e) => setFormData({ ...formData, title: e.target.value })}
@@ -380,10 +436,9 @@ export function ExpensesView() {
               </div>
 
               <div>
-                <label className="fiseha-label">Payee / Recipient</label>
+                <label className="fiseha-label">Payee / Recipient (Optional)</label>
                 <input
                   type="text"
-                  required
                   placeholder="e.g. Electric Utility Corp, Gas Station, Mechanic"
                   value={formData.paid_to}
                   onChange={(e) => setFormData({ ...formData, paid_to: e.target.value })}
@@ -412,16 +467,13 @@ export function ExpensesView() {
                 </div>
                 <div>
                   <label className="fiseha-label">Payment Method *</label>
-                  <select
+                  <PaymentMethodSelect
                     required
                     value={formData.payment_method}
-                    onChange={(e) => setFormData({ ...formData, payment_method: e.target.value as "Cash" | "Transfer" | "" })}
-                    className="fiseha-input"
-                  >
-                    <option value="">-- Select Payment Method --</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Transfer">Bank Transfer</option>
-                  </select>
+                    paymentAmount={Number(formData.price) || 0}
+                    onChange={(method) => setFormData({ ...formData, payment_method: method })}
+                    className="fiseha-input font-bold"
+                  />
                 </div>
               </div>
 
@@ -451,7 +503,7 @@ export function ExpensesView() {
                 <Button type="button" variant="outline" onClick={closeExpenseModal}>
                   Cancel
                 </Button>
-                <Button type="submit">Save Expense</Button>
+                <Button type="submit">{editingId ? "Update Expense" : "Save Expense"}</Button>
               </div>
             </form>
           </div>

@@ -5,7 +5,7 @@
 ; ==============================================================================
 
 !define PRODUCT_NAME "FISEHA"
-!define PRODUCT_VERSION "2.1.18"
+!define PRODUCT_VERSION "3.0.0"
 !define PRODUCT_PUBLISHER "FISEHA HCB FACTORY"
 !define PRODUCT_WEB_SITE "https://fiseha.local"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\FISEHA.Desktop.exe"

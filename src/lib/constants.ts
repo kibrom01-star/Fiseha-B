@@ -9,6 +9,9 @@ export const COMPANY_DEFAULTS: CompanySettings = {
   phone: "0911 76 21 75",
   email: "",
   address: "",
+  subcity: "",
+  woreda: "",
+  house_no: "",
   city: "Addis Ababa",
   country: "Ethiopia",
   currency: "Br",
@@ -33,15 +36,20 @@ export function getCompanyPrintDetails(company?: Partial<CompanySettings> | null
       : COMPANY_DEFAULTS.company_name_am || "ፍሰሃ ብርሃኔ";
   const phone = (company?.phone || "0911 76 21 75").trim() || "0911 76 21 75";
   const email = (company?.email || "").trim();
+  const subcity = (company?.subcity || company?.city || "").trim();
+  const woreda = (company?.woreda || "").trim();
+  const houseNo = (company?.house_no || "").trim();
   const address = [
     company?.address?.trim(),
-    company?.city?.trim() || "Addis Ababa",
+    subcity || "Addis Ababa",
+    woreda ? `Woreda ${woreda}` : "",
+    houseNo ? `H.No ${houseNo}` : "",
     company?.country?.trim() || "Ethiopia",
   ]
     .filter(Boolean)
     .join(", ");
   const tin = normalizeTin(company?.tin);
-  return { name, nameAm, phone, email, address, tin };
+  return { name, nameAm, phone, email, address, subcity, woreda, houseNo, tin };
 }
 
 export const DEFAULT_MACHINES: Machine[] = [
@@ -143,6 +151,7 @@ export const EXPENSE_TYPES = [
   "Office & Administration",
   "Rent",
   "Water",
+  "% of VAT",
   "Other",
 ] as const;
 
